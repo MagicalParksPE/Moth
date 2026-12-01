@@ -54,3 +54,28 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p moth-loader --release --target aarch64-apple-ios
+
+  sdk:
+    name: plugin SDK (typecheck • bundle)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repo — actions/checkout is unsupported)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -c protocol.version=2 fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/package-lock.json
+      - run: npm ci
+        working-directory: sdk
+      - run: npm run typecheck
+        working-directory: sdk
+      - run: npm run build
+        working-directory: sdk

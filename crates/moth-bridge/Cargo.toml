@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+# WIP: the iOS vtable-swap glue. Off by default and never built in host CI
+# because it can only be compiled on macOS and validated on-device (M2). Enable
+# on your Mac while bringing the bridge up. See docs/m2-bridge-bringup.md.
+ios-bridge = []
+
 [dependencies]
 moth-wire.workspace = true
 log.workspace = true
