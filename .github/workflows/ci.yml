@@ -7,12 +7,25 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# NOTE: this repository uses the SHA-256 object format. `actions/checkout`
+# initialises a SHA-1 repo and then cannot resolve the SHA-256 commit id
+# (fails with "couldn't find remote ref ..."), so every job must check out
+# manually with a SHA-256-initialised repo. See docs/ci.md.
+
 jobs:
   check:
     name: fmt • clippy • test (host)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repo — actions/checkout is unsupported)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -c protocol.version=2 fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -27,7 +40,15 @@ jobs:
     name: build iOS loader
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repo — actions/checkout is unsupported)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -c protocol.version=2 fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
