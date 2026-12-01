@@ -69,9 +69,8 @@ impl SinkChain {
         let mut current = frame;
         for sink in &mut self.sinks {
             let direction = current.direction;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sink.on_frame(&current)
-            }));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.on_frame(&current)));
             match result {
                 Ok(Action::Pass) => {}
                 Ok(Action::Replace(bytes)) => current = Frame { direction, bytes },
@@ -185,7 +184,10 @@ mod tests {
     }
 
     fn frame() -> Frame {
-        Frame { direction: Direction::GuestToHost, bytes: vec![1, 0, 0, 0] }
+        Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![1, 0, 0, 0],
+        }
     }
 
     #[test]

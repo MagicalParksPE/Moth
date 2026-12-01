@@ -80,7 +80,11 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
         Some(outb) => orig(data, outb.as_ptr(), outb.len()),
         // Dropped: return an empty answer. TODO(M2): confirm the host tolerates
         // a zero answer here, or synthesise a valid empty response.
-        None => Answer { cap: 0, ptr: core::ptr::null_mut(), len: 0 },
+        None => Answer {
+            cap: 0,
+            ptr: core::ptr::null_mut(),
+            len: 0,
+        },
     }
 }
 
