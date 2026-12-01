@@ -1,0 +1,22 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Keep Cargo.lock for the patcher tool and reproducible builds.
+# (Workspace with binaries -> commit Cargo.lock.)
+
+# Never commit Discord account data, decrypted binaries, or IPAs (see AGENTS.md).
+*.ipa
+*.dylib
+*.app/
+Payload/
+decrypted/
+*.decrypted
+
+# macOS / editor noise
+.DS_Store
+*.xcuserstate
+.idea/
+.vscode/*
+!.vscode/extensions.json

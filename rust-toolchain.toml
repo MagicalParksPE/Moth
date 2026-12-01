@@ -1,0 +1,5 @@
+[toolchain]
+channel = "stable"
+# iOS device target. Add the host target automatically via rustup.
+targets = ["aarch64-apple-ios"]
+components = ["rustfmt", "clippy"]

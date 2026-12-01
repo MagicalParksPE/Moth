@@ -1,0 +1,20 @@
+[package]
+name = "moth-loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# Built as libmoth.dylib and weak-linked into Discord by moth-patcher.
+name = "moth"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+moth-bridge.workspace = true
+moth-host.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# iOS-only runtime deps (objc/mach bindings, ctor) are added at M1/M2.

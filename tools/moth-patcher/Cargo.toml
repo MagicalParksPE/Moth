@@ -1,0 +1,17 @@
+[package]
+name = "moth-patcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "moth-patcher"
+path = "src/main.rs"
+
+[dependencies]
+moth-macho.workspace = true
+moth-sigscan.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true

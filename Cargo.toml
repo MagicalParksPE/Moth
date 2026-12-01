@@ -1,0 +1,49 @@
+# Moth — a clean-room Discord Phoenix client modification for iOS.
+#
+# Independent implementation. Mechanisms were studied from existing projects
+# (Sunbird, Astral, the Vendetta family) for understanding only; no third-party
+# source is vendored here. See README.md and docs for the architecture.
+[workspace]
+resolver = "2"
+members = [
+    "crates/moth-wire",
+    "crates/moth-macho",
+    "crates/moth-sigscan",
+    "crates/moth-loader",
+    "crates/moth-bridge",
+    "crates/moth-host",
+    "crates/moth-api",
+    "crates/moth-runtime",
+    "crates/moth-ui",
+    "crates/moth-themes",
+    "crates/moth-settings",
+    "tools/moth-patcher",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+# TODO(license): choose a licence before first public release (see LICENSE.md).
+license = "LicenseRef-UNLICENSED"
+
+[workspace.dependencies]
+# Internal crates
+moth-wire = { path = "crates/moth-wire" }
+moth-macho = { path = "crates/moth-macho" }
+moth-sigscan = { path = "crates/moth-sigscan" }
+moth-api = { path = "crates/moth-api" }
+moth-host = { path = "crates/moth-host" }
+moth-bridge = { path = "crates/moth-bridge" }
+
+# Third-party (declared centrally; enable per crate)
+thiserror = "2"
+log = "0.4"
+anyhow = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

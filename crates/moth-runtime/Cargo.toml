@@ -1,0 +1,18 @@
+[package]
+name = "moth-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The real embedded JS engine. Off by default so host builds/CI stay light;
+# turn on once M6 wiring begins. Pulls in a QuickJS binding (e.g. rquickjs).
+default = []
+engine = []
+
+[dependencies]
+moth-api.workspace = true
+thiserror.workspace = true
+log.workspace = true
