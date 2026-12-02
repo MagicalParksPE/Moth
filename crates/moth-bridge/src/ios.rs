@@ -76,6 +76,17 @@ pub unsafe fn locate_slots() -> Result<Slots, &'static str> {
     let guest_vtable = moth_locate::decode_adrp_add(text, guest_at, (base + guest_at) as u64)
         .ok_or("guest vtable adrp/add")? as usize;
 
+    // Bounds-check before any dereference: a wrong decode must never fault the
+    // host process. The vtables live in a mapped data segment within the image.
+    let img_end = base + image_vmsize(base).unwrap_or(text_len);
+    if guest_vtable < base
+        || guest_vtable + 0x18 > img_end
+        || host_vtable < base
+        || host_vtable + 0x18 > img_end
+    {
+        return Err("decoded vtable address out of image bounds");
+    }
+
     // Light shape check (Rust vtable size/align sentinels) before swapping.
     if *((guest_vtable + 0x08) as *const u64) != 0x18
         || *((guest_vtable + 0x10) as *const u64) != 0x08
@@ -128,6 +139,103 @@ unsafe fn text_vmsize(base: usize) -> Option<usize> {
         cursor += sz;
     }
     None
+}
+
+/// Max `vmaddr + vmsize` across segments, i.e. the image's mapped extent, used
+/// to bounds-check decoded addresses before dereferencing.
+unsafe fn image_vmsize(base: usize) -> Option<usize> {
+    let hdr = base as *const u8;
+    let rd32 = |off: usize| core::ptr::read_unaligned(hdr.add(off).cast::<u32>());
+    let ncmds = rd32(16);
+    let mut cursor = 32usize;
+    let mut end = 0usize;
+    for _ in 0..ncmds {
+        let cmd = rd32(cursor);
+        let sz = rd32(cursor + 4) as usize;
+        if cmd == 0x19 {
+            let vmaddr = core::ptr::read_unaligned(hdr.add(cursor + 24).cast::<u64>()) as usize;
+            let vmsize = core::ptr::read_unaligned(hdr.add(cursor + 32).cast::<u64>()) as usize;
+            end = end.max(vmaddr + vmsize);
+        }
+        cursor += sz;
+    }
+    (end > 0).then_some(end)
+}
+
+/// Fault-safe, verbose diagnostic of the bridge-slot resolution: every step is
+/// reported, and no out-of-bounds address is ever dereferenced. Read-only.
+///
+/// # Safety
+/// Reads dyld tables and mapped memory of the loaded image.
+pub unsafe fn locate_report() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    let base = match find_image("PhoenixFatClient") {
+        Some(b) => b,
+        None => return "locate: PhoenixFatClient not loaded".into(),
+    };
+    let _ = writeln!(out, "locate: image base={base:#x}");
+    let Some(text_len) = text_vmsize(base) else {
+        out.push_str("locate: no __TEXT segment");
+        return out;
+    };
+    let img_end = base + image_vmsize(base).unwrap_or(text_len);
+    let text = core::slice::from_raw_parts(base as *const u8, text_len);
+    let pat = match moth_sigscan::Pattern::parse(moth_locate::BOX_SIG) {
+        Ok(p) => p,
+        Err(_) => {
+            out.push_str("locate: bad box signature");
+            return out;
+        }
+    };
+    let hits = pat.find_all(text);
+    let _ = writeln!(out, "locate: box-sig hits={}", hits.len());
+    if hits.len() != 1 {
+        out.push_str("locate: need exactly one hit — aborting (no decode)");
+        return out;
+    }
+    let m = hits[0];
+    let host_at = m + moth_locate::HOST_ADRP_AT;
+    let guest_at = m + moth_locate::GUEST_ADRP_AT;
+    let _ = writeln!(out, "locate: match @ __TEXT+{m:#x}");
+    let host_vt = moth_locate::decode_adrp_add(text, host_at, (base + host_at) as u64);
+    let guest_vt = moth_locate::decode_adrp_add(text, guest_at, (base + guest_at) as u64);
+    let (Some(host_vt), Some(guest_vt)) = (host_vt, guest_vt) else {
+        out.push_str("locate: adrp/add decode failed");
+        return out;
+    };
+    let (host_vt, guest_vt) = (host_vt as usize, guest_vt as usize);
+    let dispatch = guest_vt + moth_locate::DISPATCH_OFF;
+    let call = host_vt + moth_locate::CALL_OFF;
+    let _ = writeln!(
+        out,
+        "locate: host_vtable={host_vt:#x} guest_vtable={guest_vt:#x}"
+    );
+    let _ = writeln!(
+        out,
+        "locate: dispatch_slot={dispatch:#x} call_slot={call:#x} delta={:#x} (want 0x2860)",
+        dispatch.wrapping_sub(call)
+    );
+    let in_img = |a: usize| a >= base && a + 0x18 <= img_end;
+    if !in_img(guest_vt) || !in_img(host_vt) {
+        let _ = writeln!(
+            out,
+            "locate: vtable out of image bounds [{base:#x},{img_end:#x}) — not dereferencing"
+        );
+        return out;
+    }
+    let size = *((guest_vt + 0x08) as *const u64);
+    let align = *((guest_vt + 0x10) as *const u64);
+    let _ = write!(
+        out,
+        "locate: guest shape size={size:#x} align={align:#x} -> {}",
+        if size == 0x18 && align == 0x08 {
+            "OK, slots look valid"
+        } else {
+            "SHAPE MISMATCH"
+        }
+    );
+    out
 }
 
 /// Trampoline installed in the guest's `dispatch` slot (host → guest).

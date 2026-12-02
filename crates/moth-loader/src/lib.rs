@@ -540,12 +540,11 @@ mod recon {
     #[allow(unused_variables)]
     fn bringup_bridge(log: &RingLog) {
         #[cfg(feature = "locate")]
-        match unsafe { moth_bridge::ios::locate_slots() } {
-            Ok(slots) => log.push(format!(
-                "locate: dispatch_slot={:p} call_slot={:p} (compare to static analysis)",
-                slots.dispatch_slot, slots.call_slot
-            )),
-            Err(e) => log.push(format!("locate: failed: {e} (no swap attempted)")),
+        {
+            log.push("locate: resolving bridge slots…".to_string());
+            for line in unsafe { moth_bridge::ios::locate_report() }.lines() {
+                log.push(line.to_string());
+            }
         }
 
         #[cfg(feature = "bridge")]
