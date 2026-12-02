@@ -17,20 +17,20 @@ use moth_wire::Direction;
 type DispatchFn =
     unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize, out: *mut c_void);
 
-/// Guest → host call. Returns the host's answer buffer. **Confirm ABI + the
-/// `Answer` layout (arm64 returns this struct via x8) on-device.** The live
-/// trampoline currently probes the return via a wider landing buffer (see
-/// [`moth_call`]); this alias documents the intended final shape.
-#[allow(dead_code)]
+/// Guest → host call: returns the host's 24-byte answer struct via x8.
+/// Confirmed against 358.0 on-device (see [`Answer`]).
 type CallFn = unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize) -> Answer;
 
-/// Host-call answer. Field layout is a best guess from the reference mods;
-/// verify against the running binary.
+/// Host-call answer, 24-byte struct returned via x8 (confirmed on 358.0 by
+/// dumping the raw sret words on-device): word0 is a flag/capacity sentinel
+/// (observed `0xffff_ffff_ffff_ffff`), word1 the byte length, word2 the data
+/// pointer. We never own or free this; it is the host's buffer, carried
+/// through unchanged.
 #[repr(C)]
 pub struct Answer {
-    pub cap: usize,
-    pub ptr: *mut u8,
+    pub flag: usize,
     pub len: usize,
+    pub ptr: *mut u8,
 }
 
 static ORIG_DISPATCH: AtomicUsize = AtomicUsize::new(0);
@@ -299,6 +299,25 @@ pub unsafe fn locate_report() -> String {
     out
 }
 
+/// Decide what to forward to `orig`, given the original frame bytes and the
+/// chain's output. On pass-through (sinks returned the bytes unchanged) we must
+/// forward the **caller's original pointer**, not a copy: Discord keeps some
+/// bridge buffers past the call (async consumption), so handing it a pointer
+/// into our short-lived `Vec` — freed when the trampoline returns — is a
+/// use-after-free. Only when a sink actually rewrote the frame do we forward
+/// our own buffer (whose contents the consumer must read synchronously; async
+/// rewriting is a later concern).
+#[inline]
+unsafe fn forward_ptr(bytes: *const u8, len: usize, outb: &[u8]) -> (*const u8, usize) {
+    let unchanged =
+        outb.len() == len && (len == 0 || outb == core::slice::from_raw_parts(bytes, len));
+    if unchanged {
+        (bytes, len) // zero-copy: the caller's own, correctly-lived buffer
+    } else {
+        (outb.as_ptr(), outb.len())
+    }
+}
+
 /// Trampoline installed in the guest's `dispatch` slot (host → guest).
 unsafe extern "C" fn moth_dispatch(
     data: *mut c_void,
@@ -307,7 +326,7 @@ unsafe extern "C" fn moth_dispatch(
     out: *mut c_void,
 ) {
     let n = DISPATCH_HITS.fetch_add(1, Ordering::SeqCst);
-    if n < 3 {
+    if n < 12 {
         trace(&format!(
             "moth_dispatch#{n} enter data={data:p} bytes={bytes:p} len={len} out={out:p}"
         ));
@@ -318,29 +337,26 @@ unsafe extern "C" fn moth_dispatch(
         core::slice::from_raw_parts(bytes, len).to_vec()
     };
     let orig: DispatchFn = core::mem::transmute(ORIG_DISPATCH.load(Ordering::SeqCst));
-    match super::process(Direction::HostToGuest, input) {
-        // Forward (possibly rewritten) bytes to the real guest dispatch.
-        Some(outb) => {
-            if n < 3 {
-                trace(&format!(
-                    "moth_dispatch#{n} calling orig len={}",
-                    outb.len()
-                ));
-            }
-            orig(data, outb.as_ptr(), outb.len(), out);
-            if n < 3 {
-                trace(&format!("moth_dispatch#{n} orig returned"));
-            }
+    // `None` (a drop-sink) simply does not deliver the frame to the guest.
+    if let Some(outb) = super::process(Direction::HostToGuest, input) {
+        let (p, l) = forward_ptr(bytes, len, &outb);
+        if n < 12 {
+            trace(&format!(
+                "moth_dispatch#{n} calling orig len={l} (orig_buf={})",
+                p == bytes
+            ));
         }
-        // Dropped: do not deliver the frame to the guest.
-        None => {}
+        orig(data, p, l, out);
+        if n < 12 {
+            trace(&format!("moth_dispatch#{n} orig returned"));
+        }
     }
 }
 
 /// Trampoline installed in the host-callbacks `call` slot (guest → host).
 unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) -> Answer {
     let n = CALL_HITS.fetch_add(1, Ordering::SeqCst);
-    if n < 3 {
+    if n < 12 {
         trace(&format!(
             "moth_call#{n} enter data={data:p} bytes={bytes:p} len={len}"
         ));
@@ -350,40 +366,29 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
     } else {
         core::slice::from_raw_parts(bytes, len).to_vec()
     };
-    // Probe landing: give `orig` a 64-byte sret buffer so that if the real
-    // answer struct is wider than our 24-byte `Answer` guess, it cannot smash
-    // our stack. We dump the raw words to learn the true field layout, then
-    // return the first 24 bytes outward (same width the caller set up for us).
-    #[repr(C)]
-    struct Land([u64; 8]);
-    type CallProbe = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> Land;
-
-    let orig: CallProbe = core::mem::transmute(ORIG_CALL.load(Ordering::SeqCst));
+    let orig: CallFn = core::mem::transmute(ORIG_CALL.load(Ordering::SeqCst));
     match super::process(Direction::GuestToHost, input) {
         Some(outb) => {
-            if n < 3 {
-                trace(&format!("moth_call#{n} calling orig len={}", outb.len()));
-            }
-            let land = orig(data, outb.as_ptr(), outb.len());
-            if n < 3 {
-                let w = &land.0;
+            let (p, l) = forward_ptr(bytes, len, &outb);
+            let a = orig(data, p, l);
+            if n < 12 {
                 trace(&format!(
-                    "moth_call#{n} orig returned words=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]",
-                    w[0], w[1], w[2], w[3], w[4], w[5]
+                    "moth_call#{n} orig returned flag={:#x} len={} ptr={:p} (orig_buf={})",
+                    a.flag,
+                    a.len,
+                    a.ptr,
+                    p == bytes
                 ));
             }
-            Answer {
-                cap: land.0[0] as usize,
-                ptr: land.0[1] as *mut u8,
-                len: land.0[2] as usize,
-            }
+            a
         }
-        // Dropped: return an empty answer. TODO(M2): confirm the host tolerates
-        // a zero answer here, or synthesise a valid empty response.
+        // Dropped: no drop-sinks run at M2 bring-up, so this path is inert. A
+        // synthesised empty answer is unverified — revisit before shipping a
+        // sink that drops guest→host calls.
         None => Answer {
-            cap: 0,
-            ptr: core::ptr::null_mut(),
+            flag: usize::MAX,
             len: 0,
+            ptr: core::ptr::null_mut(),
         },
     }
 }
