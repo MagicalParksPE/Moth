@@ -6,12 +6,18 @@
 //! `docs/architecture.md`.
 //!
 //! The frame **envelope** is now confirmed by decoding live 358.0 frames
-//! on-device (M2) — see [`BridgeHeader`]. The two directions carry different
-//! fixed headers; the guest→host header exposes the channel `opcode`, an
-//! object `id`, and a monotonic `seq`. What is still being decoded
-//! incrementally is the **payload** serialization past the header (a typed
-//! TLV form); that is why [`Value`] / [`WireError`] remain placeholders and
-//! the payload is handed out as opaque bytes.
+//! on-device (M2). There are two guest→host frame types, distinguished by the
+//! leading bytes: a **UI-op batch** (leading four zero bytes — the guest
+//! describing a view tree, see [`classify`] / [`FrameKind::UiOpBatch`]) and a
+//! **host call** (`tag` byte `01`). Host calls carry the fixed
+//! [`BridgeHeader`]: the guest→host side exposes the channel `opcode`, an
+//! object `id`, and a monotonic `seq`; the host→guest side is a shorter,
+//! opcode-less header. [`BridgeHeader::parse`] returns `None` for a UI-op batch
+//! (its tag is not a host call) — callers fall back to [`classify`].
+//!
+//! What is still being decoded incrementally is the **payload** serialization
+//! past the header (a typed TLV form); that is why [`Value`] / [`WireError`]
+//! remain placeholders and the payload is handed out as opaque bytes.
 
 use std::fmt;
 
@@ -296,6 +302,18 @@ mod tests {
         assert!(BridgeHeader::parse(Direction::GuestToHost, &[0x01, 0x00, 0x39]).is_none());
         // A host-tagged buffer read as guest (tag 0x04 != 1) must not parse.
         assert!(BridgeHeader::parse(Direction::GuestToHost, &[0x04; 20]).is_none());
+    }
+
+    #[test]
+    fn ui_op_batch_is_not_a_host_call_header() {
+        // A real guest→host UI-op batch starts with four zero bytes: it is a
+        // distinct envelope, so the host-call header parse must decline it and
+        // classify must tag it as a batch.
+        let batch = [
+            0u8, 0, 0, 0, 0x01, 0x02, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfc, 0x00,
+        ];
+        assert!(BridgeHeader::parse(Direction::GuestToHost, &batch).is_none());
+        assert_eq!(classify(&batch), FrameKind::UiOpBatch);
     }
 
     #[test]
