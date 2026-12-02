@@ -46,6 +46,17 @@ pub extern "C" fn moth_loader_main() {
 #[cfg(target_os = "ios")]
 #[ctor::ctor]
 fn moth_ctor() {
+    // Breadcrumb, written synchronously before anything else (plain file I/O —
+    // no dyld calls, no socket, safe in an initializer). It proves the dylib
+    // loaded and the ctor ran, independent of the viewer and the full boot path:
+    // if Documents/moth-ctor.txt appears but moth.log doesn't, the problem is
+    // downstream; if neither appears, injection isn't loading us at all.
+    if let Ok(home) = std::env::var("HOME") {
+        let _ = std::fs::write(
+            format!("{home}/Documents/moth-ctor.txt"),
+            b"moth ctor ran\n",
+        );
+    }
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(500));
         boot();
