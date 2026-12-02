@@ -57,10 +57,102 @@ fn moth_ctor() {
             b"moth ctor ran\n",
         );
     }
+    // Select the Phoenix engine as early as possible — synchronously here in the
+    // constructor, before `main` and before Discord's launcher reads the
+    // preference. (Writing it later, after the launcher has chosen and recorded
+    // `legacy`, is overwritten — that was the bug.) Pure preference write.
+    unsafe { phoenix_launch::enable() };
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(500));
         boot();
     });
+}
+
+/// Force Discord's launcher to boot Phoenix: set `launch_client = "phoenix"` in
+/// the `discord_fat_client` defaults suite and reset `unhealthy_phoenix_launches`
+/// to 0 (so the health-fallback doesn't drop back to React Native). This mirrors
+/// the engine-selection the reference mod performs. Written through NSUserDefaults
+/// (objc). Self-contained so the constructor can call it in every iOS build.
+#[cfg(target_os = "ios")]
+mod phoenix_launch {
+    use core::ffi::{c_char, c_void};
+
+    type Id = *const c_void;
+    type Sel = *const c_void;
+    type CFStringRef = *const c_void;
+    const KCF_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            enc: u32,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    unsafe fn cfstr(s: &str) -> CFStringRef {
+        match std::ffi::CString::new(s) {
+            Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
+            Err(_) => core::ptr::null(),
+        }
+    }
+
+    unsafe fn sel(s: &str) -> Sel {
+        std::ffi::CString::new(s)
+            .map(|c| sel_registerName(c.as_ptr()))
+            .unwrap_or(core::ptr::null())
+    }
+
+    pub unsafe fn enable() {
+        let msg_a: unsafe extern "C" fn(Id, Sel) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_b: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_obj: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_int: unsafe extern "C" fn(Id, Sel, i64, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+
+        let clsname = match std::ffi::CString::new("NSUserDefaults") {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let cls = objc_getClass(clsname.as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let suite = cfstr("discord_fat_client");
+        let client_key = cfstr("launch_client");
+        let phoenix = cfstr("phoenix");
+        let unhealthy_key = cfstr("unhealthy_phoenix_launches");
+        if suite.is_null() || client_key.is_null() || phoenix.is_null() || unhealthy_key.is_null() {
+            return;
+        }
+        let alloc = msg_a(cls, sel("alloc"));
+        let defaults = msg_b(alloc, sel("initWithSuiteName:"), suite as Id);
+        if !defaults.is_null() {
+            msg_obj(
+                defaults,
+                sel("setObject:forKey:"),
+                phoenix as Id,
+                client_key as Id,
+            );
+            msg_int(defaults, sel("setInteger:forKey:"), 0, unhealthy_key as Id);
+        }
+        CFRelease(suite);
+        CFRelease(client_key);
+        CFRelease(phoenix);
+        CFRelease(unhealthy_key);
+    }
 }
 
 /// Read-only reconnaissance + localhost viewer, wired at launch (iOS `recon`
@@ -120,14 +212,6 @@ mod recon {
             user: CFStringRef,
             host: CFStringRef,
         ) -> CFTypeRef;
-        fn CFPreferencesSetValue(
-            key: CFStringRef,
-            value: CFTypeRef,
-            app: CFStringRef,
-            user: CFStringRef,
-            host: CFStringRef,
-        );
-        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
     }
 
     unsafe fn cfstr(s: &str) -> CFStringRef {
@@ -135,6 +219,63 @@ mod recon {
             Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
             Err(_) => core::ptr::null(),
         }
+    }
+
+    // --- Objective-C runtime, to write the preference through NSUserDefaults so
+    // it lands in Discord's live defaults cache (CFPreferences writes can be
+    // clobbered by the app's cached NSUserDefaults). CFString is toll-free
+    // bridged to NSString, so CFStringRef doubles as an id. ---
+    type Id = *const c_void;
+    type Sel = *const c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    unsafe fn sel(name: &str) -> Sel {
+        std::ffi::CString::new(name)
+            .map(|c| sel_registerName(c.as_ptr()))
+            .unwrap_or(core::ptr::null())
+    }
+
+    /// `[[NSUserDefaults alloc] initWithSuiteName:suite] setObject:value
+    /// forKey:key]`. Writes into the shared defaults cache. Best-effort.
+    unsafe fn ns_set_suite_string(suite: &str, key: &str, value: &str) -> bool {
+        let msg_a: unsafe extern "C" fn(Id, Sel) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_b: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_c: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+
+        let cls_name = match std::ffi::CString::new("NSUserDefaults") {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let cls = objc_getClass(cls_name.as_ptr());
+        if cls.is_null() {
+            return false;
+        }
+        let (suite_s, key_s, val_s) = (cfstr(suite), cfstr(key), cfstr(value));
+        if suite_s.is_null() || key_s.is_null() || val_s.is_null() {
+            return false;
+        }
+        let alloc = msg_a(cls, sel("alloc"));
+        let defaults = msg_b(alloc, sel("initWithSuiteName:"), suite_s as Id);
+        let ok = if defaults.is_null() {
+            false
+        } else {
+            msg_c(defaults, sel("setObject:forKey:"), val_s as Id, key_s as Id);
+            true
+        };
+        // NSUserDefaults copies the key/value; our CFString refs can be released.
+        CFRelease(suite_s);
+        CFRelease(key_s);
+        CFRelease(val_s);
+        ok
     }
 
     unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
@@ -172,12 +313,14 @@ mod recon {
             "defaults[{label}]: {n} keys; launch/phoenix matches:"
         ));
         let mut shown = 0;
+        let mut all_names: Vec<String> = Vec::new();
         for i in 0..n {
             let k = CFArrayGetValueAtIndex(keys, i) as CFStringRef;
             let name = match cfstring_to_rust(k) {
                 Some(s) => s,
                 None => continue,
             };
+            all_names.push(name.clone());
             let low = name.to_lowercase();
             if low.contains("phoenix")
                 || low.contains("launch")
@@ -206,6 +349,9 @@ mod recon {
         if shown == 0 {
             log.push(format!("  (no launch/phoenix keys in [{label}])"));
         }
+        // Safety net: list every key name so we can spot an unexpectedly-named
+        // control knob without another round-trip.
+        log.push(format!("  all[{label}] keys: {}", all_names.join(", ")));
         CFRelease(keys);
     }
 
@@ -213,25 +359,25 @@ mod recon {
     /// app's own domain, and log what we find. Pure read — sets nothing.
     unsafe fn dump_phoenix_defaults(log: &RingLog) {
         log.push("defaults: reading Phoenix launch preference…".to_string());
-        if let Ok(group_id) = std::ffi::CString::new("group.com.hammerandchisel.discord") {
-            let group = CFStringCreateWithCString(core::ptr::null(), group_id.as_ptr(), KCF_UTF8);
-            dump_defaults_domain(log, group, "group.com.hammerandchisel.discord");
-            if !group.is_null() {
-                CFRelease(group);
+        for suite_name in ["discord_fat_client", "group.com.hammerandchisel.discord"] {
+            if let Ok(id) = std::ffi::CString::new(suite_name) {
+                let suite = CFStringCreateWithCString(core::ptr::null(), id.as_ptr(), KCF_UTF8);
+                dump_defaults_domain(log, suite, suite_name);
+                if !suite.is_null() {
+                    CFRelease(suite);
+                }
             }
         }
         dump_defaults_domain(log, kCFPreferencesCurrentApplication, "app");
     }
 
-    /// Auto-enable Phoenix: set `last_launch_client_key = "phoenix"` in the
-    /// app-group suite. Discord reads it at launch and runs the legacy (RN)
-    /// client when it's "legacy", so this takes effect on the next hard launch.
-    /// Idempotent; runs every boot so a health-fallback to "legacy" is re-armed.
+    /// Re-assert the engine preference late (the constructor sets it before
+    /// `main`; this re-arms it after boot in case the launcher rewrote it).
+    /// `launch_client = "phoenix"` in the `discord_fat_client` suite.
     unsafe fn enable_phoenix_launch(log: &RingLog) {
-        let app = cfstr("group.com.hammerandchisel.discord");
-        let key = cfstr("last_launch_client_key");
-        let val = cfstr("phoenix");
-        if app.is_null() || key.is_null() || val.is_null() {
+        let app = cfstr("discord_fat_client");
+        let key = cfstr("launch_client");
+        if app.is_null() || key.is_null() {
             log.push("enable: CFString allocation failed".to_string());
             return;
         }
@@ -249,14 +395,13 @@ mod recon {
             CFRelease(prev);
             s
         };
-        CFPreferencesSetValue(key, val, app, user, host);
-        let synced = CFPreferencesSynchronize(app, user, host) != 0;
-        log.push(format!(
-            "enable: last_launch_client_key {prev_s} -> \"phoenix\" (sync={synced}); restart to apply"
-        ));
         CFRelease(app);
         CFRelease(key);
-        CFRelease(val);
+
+        let ok = ns_set_suite_string("discord_fat_client", "launch_client", "phoenix");
+        log.push(format!(
+            "enable: discord_fat_client/launch_client {prev_s} -> \"phoenix\" (ok={ok})"
+        ));
     }
 
     pub fn start(log: RingLog) {
@@ -395,17 +540,16 @@ mod recon {
     #[allow(unused_variables)]
     fn bringup_bridge(log: &RingLog) {
         #[cfg(feature = "locate")]
-        match unsafe { moth_bridge::ios::locate_slots() } {
-            Ok(slots) => log.push(format!(
-                "locate: dispatch_slot={:p} call_slot={:p} (compare to static analysis)",
-                slots.dispatch_slot, slots.call_slot
-            )),
-            Err(e) => log.push(format!("locate: failed: {e} (no swap attempted)")),
+        {
+            log.push("locate: resolving bridge slots…".to_string());
+            for line in unsafe { moth_bridge::ios::locate_report() }.lines() {
+                log.push(line.to_string());
+            }
         }
 
         #[cfg(feature = "bridge")]
         {
-            log.push("bridge: installing vtable swap (install)…");
+            log.push("bridge: installing vtable swap…");
             match unsafe { moth_bridge::ios::install() } {
                 Ok(()) => log.push("bridge: slots swapped — frames below are live"),
                 Err(e) => log.push(format!("bridge: install failed, originals intact: {e}")),
