@@ -120,14 +120,6 @@ mod recon {
             user: CFStringRef,
             host: CFStringRef,
         ) -> CFTypeRef;
-        fn CFPreferencesSetValue(
-            key: CFStringRef,
-            value: CFTypeRef,
-            app: CFStringRef,
-            user: CFStringRef,
-            host: CFStringRef,
-        );
-        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
     }
 
     unsafe fn cfstr(s: &str) -> CFStringRef {
@@ -135,6 +127,63 @@ mod recon {
             Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
             Err(_) => core::ptr::null(),
         }
+    }
+
+    // --- Objective-C runtime, to write the preference through NSUserDefaults so
+    // it lands in Discord's live defaults cache (CFPreferences writes can be
+    // clobbered by the app's cached NSUserDefaults). CFString is toll-free
+    // bridged to NSString, so CFStringRef doubles as an id. ---
+    type Id = *const c_void;
+    type Sel = *const c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    unsafe fn sel(name: &str) -> Sel {
+        std::ffi::CString::new(name)
+            .map(|c| sel_registerName(c.as_ptr()))
+            .unwrap_or(core::ptr::null())
+    }
+
+    /// `[[NSUserDefaults alloc] initWithSuiteName:suite] setObject:value
+    /// forKey:key]`. Writes into the shared defaults cache. Best-effort.
+    unsafe fn ns_set_suite_string(suite: &str, key: &str, value: &str) -> bool {
+        let msg_a: unsafe extern "C" fn(Id, Sel) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_b: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_c: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+
+        let cls_name = match std::ffi::CString::new("NSUserDefaults") {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let cls = objc_getClass(cls_name.as_ptr());
+        if cls.is_null() {
+            return false;
+        }
+        let (suite_s, key_s, val_s) = (cfstr(suite), cfstr(key), cfstr(value));
+        if suite_s.is_null() || key_s.is_null() || val_s.is_null() {
+            return false;
+        }
+        let alloc = msg_a(cls, sel("alloc"));
+        let defaults = msg_b(alloc, sel("initWithSuiteName:"), suite_s as Id);
+        let ok = if defaults.is_null() {
+            false
+        } else {
+            msg_c(defaults, sel("setObject:forKey:"), val_s as Id, key_s as Id);
+            true
+        };
+        // NSUserDefaults copies the key/value; our CFString refs can be released.
+        CFRelease(suite_s);
+        CFRelease(key_s);
+        CFRelease(val_s);
+        ok
     }
 
     unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
@@ -172,12 +221,14 @@ mod recon {
             "defaults[{label}]: {n} keys; launch/phoenix matches:"
         ));
         let mut shown = 0;
+        let mut all_names: Vec<String> = Vec::new();
         for i in 0..n {
             let k = CFArrayGetValueAtIndex(keys, i) as CFStringRef;
             let name = match cfstring_to_rust(k) {
                 Some(s) => s,
                 None => continue,
             };
+            all_names.push(name.clone());
             let low = name.to_lowercase();
             if low.contains("phoenix")
                 || low.contains("launch")
@@ -206,6 +257,9 @@ mod recon {
         if shown == 0 {
             log.push(format!("  (no launch/phoenix keys in [{label}])"));
         }
+        // Safety net: list every key name so we can spot an unexpectedly-named
+        // control knob without another round-trip.
+        log.push(format!("  all[{label}] keys: {}", all_names.join(", ")));
         CFRelease(keys);
     }
 
@@ -249,14 +303,19 @@ mod recon {
             CFRelease(prev);
             s
         };
-        CFPreferencesSetValue(key, val, app, user, host);
-        let synced = CFPreferencesSynchronize(app, user, host) != 0;
-        log.push(format!(
-            "enable: last_launch_client_key {prev_s} -> \"phoenix\" (sync={synced}); restart to apply"
-        ));
         CFRelease(app);
         CFRelease(key);
         CFRelease(val);
+
+        // Write through NSUserDefaults so it lands in Discord's live cache.
+        let ok = ns_set_suite_string(
+            "group.com.hammerandchisel.discord",
+            "last_launch_client_key",
+            "phoenix",
+        );
+        log.push(format!(
+            "enable: last_launch_client_key {prev_s} -> \"phoenix\" via NSUserDefaults (ok={ok}); hard-restart to apply"
+        ));
     }
 
     pub fn start(log: RingLog) {
