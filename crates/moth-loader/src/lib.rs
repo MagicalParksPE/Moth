@@ -71,7 +71,7 @@ fn moth_ctor() {
 /// on-device. See docs/m2-bringup-iphone.md.
 #[cfg(all(target_os = "ios", feature = "recon"))]
 mod recon {
-    use core::ffi::{c_char, c_void, CStr};
+    use core::ffi::{c_char, c_int, c_void, CStr};
 
     use moth_bridge::RingLog;
 
@@ -79,38 +79,190 @@ mod recon {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(index: u32) -> *const c_char;
         fn _dyld_get_image_header(index: u32) -> *const c_void;
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    const RTLD_NOW: c_int = 2;
+
+    // --- CoreFoundation (CFPreferences) FFI, for reading the Phoenix launch
+    // preference. Opaque CF types are modelled as thin pointers. ---
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    const KCF_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    #[allow(non_upper_case_globals)]
+    extern "C" {
+        static kCFPreferencesCurrentApplication: CFStringRef;
+        static kCFPreferencesCurrentUser: CFStringRef;
+        static kCFPreferencesAnyUser: CFStringRef;
+        static kCFPreferencesAnyHost: CFStringRef;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFCopyDescription(cf: CFTypeRef) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(arr: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFPreferencesCopyKeyList(
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        ) -> CFArrayRef;
+        fn CFPreferencesCopyValue(
+            key: CFStringRef,
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        ) -> CFTypeRef;
+        fn CFPreferencesSetValue(
+            key: CFStringRef,
+            value: CFTypeRef,
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        );
+        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
+    }
+
+    unsafe fn cfstr(s: &str) -> CFStringRef {
+        match std::ffi::CString::new(s) {
+            Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
+            Err(_) => core::ptr::null(),
+        }
+    }
+
+    unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0i8; 2048];
+        if CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, KCF_UTF8) != 0 {
+            Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    }
+
+    /// Dump the launch-related keys of one preferences domain to the log. This
+    /// is how we learn the exact `phoenixLaunchClient` key and its current value
+    /// without guessing — the auto-enable step then writes it back.
+    unsafe fn dump_defaults_domain(log: &RingLog, app: CFStringRef, label: &str) {
+        if app.is_null() {
+            return;
+        }
+        let (mut user, mut host) = (kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        let mut keys = CFPreferencesCopyKeyList(app, user, host);
+        if keys.is_null() {
+            user = kCFPreferencesAnyUser;
+            host = kCFPreferencesAnyHost;
+            keys = CFPreferencesCopyKeyList(app, user, host);
+        }
+        if keys.is_null() {
+            log.push(format!("defaults[{label}]: none readable"));
+            return;
+        }
+        let n = CFArrayGetCount(keys);
+        log.push(format!(
+            "defaults[{label}]: {n} keys; launch/phoenix matches:"
+        ));
+        let mut shown = 0;
+        for i in 0..n {
+            let k = CFArrayGetValueAtIndex(keys, i) as CFStringRef;
+            let name = match cfstring_to_rust(k) {
+                Some(s) => s,
+                None => continue,
+            };
+            let low = name.to_lowercase();
+            if low.contains("phoenix")
+                || low.contains("launch")
+                || low.contains("client")
+                || low.contains("healthy")
+            {
+                let val = CFPreferencesCopyValue(k, app, user, host);
+                let desc = if val.is_null() {
+                    "<nil>".to_string()
+                } else {
+                    let d = CFCopyDescription(val);
+                    let s = cfstring_to_rust(d).unwrap_or_else(|| "<undescribable>".to_string());
+                    if !d.is_null() {
+                        CFRelease(d);
+                    }
+                    CFRelease(val);
+                    s
+                };
+                log.push(format!("  {name} = {desc}"));
+                shown += 1;
+                if shown >= 40 {
+                    break;
+                }
+            }
+        }
+        if shown == 0 {
+            log.push(format!("  (no launch/phoenix keys in [{label}])"));
+        }
+        CFRelease(keys);
+    }
+
+    /// Read the Phoenix launch preference from both the app-group suite and the
+    /// app's own domain, and log what we find. Pure read — sets nothing.
+    unsafe fn dump_phoenix_defaults(log: &RingLog) {
+        log.push("defaults: reading Phoenix launch preference…".to_string());
+        if let Ok(group_id) = std::ffi::CString::new("group.com.hammerandchisel.discord") {
+            let group = CFStringCreateWithCString(core::ptr::null(), group_id.as_ptr(), KCF_UTF8);
+            dump_defaults_domain(log, group, "group.com.hammerandchisel.discord");
+            if !group.is_null() {
+                CFRelease(group);
+            }
+        }
+        dump_defaults_domain(log, kCFPreferencesCurrentApplication, "app");
+    }
+
+    /// Auto-enable Phoenix: set `last_launch_client_key = "phoenix"` in the
+    /// app-group suite. Discord reads it at launch and runs the legacy (RN)
+    /// client when it's "legacy", so this takes effect on the next hard launch.
+    /// Idempotent; runs every boot so a health-fallback to "legacy" is re-armed.
+    unsafe fn enable_phoenix_launch(log: &RingLog) {
+        let app = cfstr("group.com.hammerandchisel.discord");
+        let key = cfstr("last_launch_client_key");
+        let val = cfstr("phoenix");
+        if app.is_null() || key.is_null() || val.is_null() {
+            log.push("enable: CFString allocation failed".to_string());
+            return;
+        }
+        let user = kCFPreferencesCurrentUser;
+        let host = kCFPreferencesAnyHost;
+        let prev = CFPreferencesCopyValue(key, app, user, host);
+        let prev_s = if prev.is_null() {
+            "<nil>".to_string()
+        } else {
+            let d = CFCopyDescription(prev);
+            let s = cfstring_to_rust(d).unwrap_or_else(|| "<?>".to_string());
+            if !d.is_null() {
+                CFRelease(d);
+            }
+            CFRelease(prev);
+            s
+        };
+        CFPreferencesSetValue(key, val, app, user, host);
+        let synced = CFPreferencesSynchronize(app, user, host) != 0;
+        log.push(format!(
+            "enable: last_launch_client_key {prev_s} -> \"phoenix\" (sync={synced}); restart to apply"
+        ));
+        CFRelease(app);
+        CFRelease(key);
+        CFRelease(val);
     }
 
     pub fn start(log: RingLog) {
-        log.push("recon: scanning PhoenixFatClient __TEXT…");
-        // PhoenixFatClient isn't a direct load of the main binary — it's pulled
-        // in indirectly and may appear a little after launch. Poll for it (~5s)
-        // rather than checking once; only NotLoaded is retried.
-        let mut outcome = Err(ReconErr::NotLoaded);
-        for _ in 0..20 {
-            outcome = unsafe { phoenix_text_slice() };
-            if !matches!(outcome, Err(ReconErr::NotLoaded)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        match outcome {
-            Ok(slice) => {
-                let report = moth_recon::analyze(slice);
-                for line in report.render() {
-                    log.push(line);
-                }
-            }
-            Err(e) => {
-                log.push(format!("recon: {e}"));
-                unsafe { dump_images(&log) };
-            }
-        }
-
-        // Bridge bring-up, staged (see docs/m2-ondevice-runbook.md). Done before
-        // the viewer starts so a swap is installed as early as possible.
-        bringup_bridge(&log);
-
+        // Bring up the output channels first so the log is live immediately,
+        // then wait for PhoenixFatClient (it loads indirectly, after the core
+        // initialises — often only once the app is past the splash/login).
         match moth_logview::serve(log.clone(), "127.0.0.1:8787") {
             Ok(v) => log.push(format!("viewer: open http://{} in Safari", v.addr)),
             Err(e) => log.push(format!("viewer: failed to start: {e}")),
@@ -127,6 +279,113 @@ mod recon {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
             });
             log.push("files: mirroring log to Documents/moth.log".to_string());
+        }
+
+        // Phoenix launch enablement: log the current launch preference, then
+        // auto-enable Phoenix (write it back). Takes effect on the next launch.
+        unsafe {
+            dump_phoenix_defaults(&log);
+            enable_phoenix_launch(&log);
+        }
+
+        wait_for_phoenix_then_recon(&log);
+    }
+
+    /// Wait (up to ~120s, with heartbeats) for `PhoenixFatClient` to load, then
+    /// scan its `__TEXT` and run the bridge bring-up. The framework is pulled in
+    /// indirectly, so interacting with the app (logging in, opening a channel)
+    /// is what triggers it; this keeps the output live while waiting.
+    fn wait_for_phoenix_then_recon(log: &RingLog) {
+        log.push("recon: waiting for PhoenixFatClient to load…");
+        const STEP_MS: u32 = 500;
+        const MAX_MS: u32 = 20_000;
+        let mut waited = 0u32;
+        let mut slice = loop {
+            match unsafe { phoenix_text_slice() } {
+                Ok(s) => break Some(s),
+                Err(ReconErr::NotLoaded) => {
+                    if waited >= MAX_MS {
+                        break None;
+                    }
+                    if waited > 0 && waited % 10_000 == 0 {
+                        log.push(format!(
+                            "recon: still waiting for PhoenixFatClient ({}s) — try using the app…",
+                            waited / 1000
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(STEP_MS as u64));
+                    waited += STEP_MS;
+                }
+                Err(e) => {
+                    log.push(format!("recon: {e}"));
+                    break None;
+                }
+            }
+        };
+
+        // Not auto-loaded: Discord dlopen's PhoenixFatClient on demand and falls
+        // back to React Native if it fails ("Phoenix didn't load; launching
+        // React Native" lives in the main binary). Force the dlopen ourselves to
+        // surface the exact reason via dlerror() — bad signature, policy, or a
+        // missing dependency — then re-check.
+        if slice.is_none() {
+            if unsafe { try_force_load_phoenix(log) } {
+                slice = unsafe { phoenix_text_slice() }.ok();
+            }
+        }
+
+        match slice {
+            Some(s) => {
+                log.push("recon: PhoenixFatClient mapped — scanning __TEXT");
+                let report = moth_recon::analyze(s);
+                for line in report.render() {
+                    log.push(line);
+                }
+                // Bridge bring-up (locate/swap) now that the framework is mapped.
+                bringup_bridge(log);
+            }
+            None => {
+                log.push("recon: PhoenixFatClient unavailable (RN-fallback?)");
+                unsafe { dump_images(log) };
+            }
+        }
+    }
+
+    /// Discord loads PhoenixFatClient lazily and silently drops to React Native
+    /// if it fails. Force the load ourselves so `dlerror()` reveals *why* — the
+    /// single most useful fact for a non-loading guest. Returns true if it maps.
+    unsafe fn try_force_load_phoenix(log: &RingLog) -> bool {
+        let exe_ptr = _dyld_get_image_name(0);
+        if exe_ptr.is_null() {
+            log.push("dlopen: main image path unavailable".to_string());
+            return false;
+        }
+        let exe = CStr::from_ptr(exe_ptr).to_string_lossy();
+        let dir = match exe.rfind('/') {
+            Some(i) => &exe[..i],
+            None => return false,
+        };
+        let path = format!("{dir}/Frameworks/PhoenixFatClient.framework/PhoenixFatClient");
+        log.push(format!("dlopen: forcing load of {path}"));
+        let cpath = match std::ffi::CString::new(path) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        // Clear any stale error, then attempt the load.
+        dlerror();
+        let handle = dlopen(cpath.as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            let e = dlerror();
+            let why = if e.is_null() {
+                "unknown".to_string()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            };
+            log.push(format!("dlopen: FAILED — {why}"));
+            false
+        } else {
+            log.push("dlopen: PhoenixFatClient mapped by Moth".to_string());
+            true
         }
     }
 
