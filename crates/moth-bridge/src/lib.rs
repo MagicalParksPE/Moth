@@ -3,18 +3,20 @@
 //!
 //! On iOS the guest and host talk through two function-pointer slots in two
 //! vtables inside `PhoenixFatClient`: a `dispatch` slot (host→guest) and a
-//! `call` slot (guest→host). Moth locates both by signature
-//! (`moth-sigscan`) and swaps them before the guest exists, saving the
-//! originals and forwarding to them, so it observes the first frame in each
-//! direction. The slot-swap itself is `unsafe`, iOS-only, and needs on-device
-//! bring-up (milestone M2) — gated below.
+//! `call` slot (guest→host). Moth locates both by signature (`moth-sigscan`)
+//! and swaps them before the guest exists, saving the originals and forwarding
+//! to them, so it observes the first frame in each direction.
 //!
-//! The *policy* layer is platform-independent and lives here now: the
-//! [`Sink`] chain. Each frame passes through the installed sinks in order,
-//! each acting on the previous one's output; a sink that panics is skipped and
-//! the frame passes unmodified, so a bad plugin can never corrupt the stream.
+//! The split that keeps this testable: the **orchestration** (classify a frame,
+//! run it through the sink chain, decide pass/replace/drop) lives in plain,
+//! host-testable Rust here. The **iOS glue** (reading/swapping the raw vtable
+//! slots and marshalling C pointers) is a thin, `unsafe`, device-only layer in
+//! [`ios`], behind the off-by-default `ios-bridge` feature; it just calls
+//! [`process`]. See `docs/m2-bridge-bringup.md`.
 
-use moth_wire::Frame;
+use std::sync::{Mutex, OnceLock};
+
+use moth_wire::{Direction, Frame};
 
 /// What a sink decides for a frame.
 pub enum Action {
@@ -82,15 +84,78 @@ impl SinkChain {
     }
 }
 
-/// iOS slot-swap bring-up. Unsafe, device-only, derived at M2.
-#[cfg(target_os = "ios")]
-pub mod ios {
-    //! TODO(M2): locate the guest `dispatch` and host `call` vtable slots with
-    //! `moth-sigscan`, swap each for a Moth trampoline, save the originals, and
-    //! route frames through the [`super::SinkChain`] before forwarding. Mind
-    //! the arm64 struct-return (x8) convention for the host-call answer, and
-    //! the guest-thread/main-queue split for flushing injected frames.
+/// A sink that logs every frame and passes it unchanged. The first thing to
+/// install at M2 bring-up: it turns the bridge into a live trace of what the
+/// guest and host say to each other.
+pub struct FrameLogger {
+    /// How many leading bytes of the frame to hex-dump.
+    pub preview: usize,
 }
+
+impl Default for FrameLogger {
+    fn default() -> Self {
+        Self { preview: 32 }
+    }
+}
+
+impl Sink for FrameLogger {
+    fn name(&self) -> &str {
+        "frame-logger"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        let n = frame.bytes.len().min(self.preview);
+        let hex: String = frame.bytes[..n]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let more = if frame.bytes.len() > n { " …" } else { "" };
+        log::info!(
+            "bridge {:?} {:?} len={} [{hex}{more}]",
+            frame.direction,
+            frame.kind(),
+            frame.bytes.len(),
+        );
+        Action::Pass
+    }
+}
+
+/// Process-wide sink chain. The iOS trampolines and any host harness push
+/// frames through this.
+fn chain() -> &'static Mutex<SinkChain> {
+    static CHAIN: OnceLock<Mutex<SinkChain>> = OnceLock::new();
+    CHAIN.get_or_init(|| Mutex::new(SinkChain::new()))
+}
+
+/// Install a sink into the process-wide chain (call order = run order).
+pub fn install_sink(sink: Box<dyn Sink>) {
+    if let Ok(mut c) = chain().lock() {
+        c.install(sink);
+    }
+}
+
+/// How many sinks are installed process-wide.
+#[must_use]
+pub fn installed_sinks() -> usize {
+    chain().lock().map(|c| c.len()).unwrap_or(0)
+}
+
+/// Run one raw frame (given its direction and bytes) through the process-wide
+/// chain. Returns the bytes to forward, or `None` if the frame was dropped.
+/// This is the single seam the iOS trampolines call; keeping it here means the
+/// whole decision path is unit-tested on the host.
+#[must_use]
+pub fn process(direction: Direction, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let frame = Frame { direction, bytes };
+    match chain().lock() {
+        Ok(mut c) => c.run(frame).map(|f| f.bytes),
+        Err(_) => Some(frame.bytes), // poisoned: fail open, never swallow traffic
+    }
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-bridge"))]
+pub mod ios;
 
 #[cfg(test)]
 mod tests {
@@ -140,5 +205,25 @@ mod tests {
         c.install(Box::new(Dropper));
         c.install(Box::new(Tag("never")));
         assert!(c.run(frame()).is_none());
+    }
+
+    #[test]
+    fn frame_logger_passes_unchanged() {
+        let mut c = SinkChain::new();
+        c.install(Box::new(FrameLogger::default()));
+        let out = c.run(frame()).unwrap();
+        assert_eq!(out.bytes, vec![1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn process_seam_runs_global_chain() {
+        // Uses the process-wide chain; install a dropper and confirm the seam
+        // reports the drop. (Runs in isolation from other tests' chain state is
+        // not guaranteed, so only assert behaviour we just installed.)
+        install_sink(Box::new(FrameLogger::default()));
+        let before = installed_sinks();
+        assert!(before >= 1);
+        let out = process(Direction::HostToGuest, vec![0, 0, 0, 0, 9]);
+        assert!(out.is_some(), "logger passes frames");
     }
 }

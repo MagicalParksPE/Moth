@@ -8,11 +8,11 @@ until frames are observed on-device.
 | --- | --- | --- | --- |
 | M0 | Tooling & clean base | Discord launches from a re-signed IPA you built; workspace + CI green | scaffold done |
 | M1 | Injection | Loader's constructor runs inside Discord on-device | patcher core done + tested; on-device pending |
-| M2 | See the bridge | UI-op batches + host calls decoded live both ways | not started |
+| M2 | See the bridge | UI-op batches + host calls decoded live both ways | scaffold + bring-up guide ready; on-device pending |
 | M3 | Host map | Resolve events/methods by name on the running build | `moth-host` table ready; discovery pending |
 | M4 | First real effect | A visible, reversible change driven through a sink | `moth-bridge` sink chain ready |
 | M5 | Native settings UI | Moth settings render as native UI, no JS injection | `moth-ui`/`moth-settings` sketched |
-| M6 | Plugin runtime + API | A sandboxed plugin toggled in settings changes behaviour; grants enforced | `moth-api`/`moth-runtime` scaffolded |
+| M6 | Plugin runtime + API | A sandboxed plugin toggled in settings changes behaviour; grants enforced | api + TS SDK + sample ready; QuickJS engine pending |
 | M7 | Themes, catalog, delivery | Patch, install, add plugin/theme, recover from a bad build | `moth-themes` sketched; patcher IPA/zip pending |
 
 Cross-cutting from day one: **resilience** (signature scanning, startup

@@ -1,0 +1,9 @@
+{
+  "id": "text-replace",
+  "name": "Text Replace",
+  "version": "0.1.0",
+  "author": "Moth",
+  "description": "Replace text in messages you send, by rule.",
+  "grants": ["messages", "settings"],
+  "entry": "index.ts"
+}
