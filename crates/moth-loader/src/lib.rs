@@ -71,7 +71,7 @@ fn moth_ctor() {
 /// on-device. See docs/m2-bringup-iphone.md.
 #[cfg(all(target_os = "ios", feature = "recon"))]
 mod recon {
-    use core::ffi::{c_char, c_void, CStr};
+    use core::ffi::{c_char, c_int, c_void, CStr};
 
     use moth_bridge::RingLog;
 
@@ -79,7 +79,11 @@ mod recon {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(index: u32) -> *const c_char;
         fn _dyld_get_image_header(index: u32) -> *const c_void;
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlerror() -> *const c_char;
     }
+
+    const RTLD_NOW: c_int = 2;
 
     pub fn start(log: RingLog) {
         // Bring up the output channels first so the log is live immediately,
@@ -113,9 +117,9 @@ mod recon {
     fn wait_for_phoenix_then_recon(log: &RingLog) {
         log.push("recon: waiting for PhoenixFatClient to load…");
         const STEP_MS: u32 = 500;
-        const MAX_MS: u32 = 120_000;
+        const MAX_MS: u32 = 20_000;
         let mut waited = 0u32;
-        let slice = loop {
+        let mut slice = loop {
             match unsafe { phoenix_text_slice() } {
                 Ok(s) => break Some(s),
                 Err(ReconErr::NotLoaded) => {
@@ -137,9 +141,21 @@ mod recon {
                 }
             }
         };
+
+        // Not auto-loaded: Discord dlopen's PhoenixFatClient on demand and falls
+        // back to React Native if it fails ("Phoenix didn't load; launching
+        // React Native" lives in the main binary). Force the dlopen ourselves to
+        // surface the exact reason via dlerror() — bad signature, policy, or a
+        // missing dependency — then re-check.
+        if slice.is_none() {
+            if unsafe { try_force_load_phoenix(log) } {
+                slice = unsafe { phoenix_text_slice() }.ok();
+            }
+        }
+
         match slice {
             Some(s) => {
-                log.push("recon: PhoenixFatClient loaded — scanning __TEXT");
+                log.push("recon: PhoenixFatClient mapped — scanning __TEXT");
                 let report = moth_recon::analyze(s);
                 for line in report.render() {
                     log.push(line);
@@ -148,9 +164,47 @@ mod recon {
                 bringup_bridge(log);
             }
             None => {
-                log.push("recon: gave up waiting for PhoenixFatClient");
+                log.push("recon: PhoenixFatClient unavailable (RN-fallback?)");
                 unsafe { dump_images(log) };
             }
+        }
+    }
+
+    /// Discord loads PhoenixFatClient lazily and silently drops to React Native
+    /// if it fails. Force the load ourselves so `dlerror()` reveals *why* — the
+    /// single most useful fact for a non-loading guest. Returns true if it maps.
+    unsafe fn try_force_load_phoenix(log: &RingLog) -> bool {
+        let exe_ptr = _dyld_get_image_name(0);
+        if exe_ptr.is_null() {
+            log.push("dlopen: main image path unavailable".to_string());
+            return false;
+        }
+        let exe = CStr::from_ptr(exe_ptr).to_string_lossy();
+        let dir = match exe.rfind('/') {
+            Some(i) => &exe[..i],
+            None => return false,
+        };
+        let path = format!("{dir}/Frameworks/PhoenixFatClient.framework/PhoenixFatClient");
+        log.push(format!("dlopen: forcing load of {path}"));
+        let cpath = match std::ffi::CString::new(path) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        // Clear any stale error, then attempt the load.
+        dlerror();
+        let handle = dlopen(cpath.as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            let e = dlerror();
+            let why = if e.is_null() {
+                "unknown".to_string()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            };
+            log.push(format!("dlopen: FAILED — {why}"));
+            false
+        } else {
+            log.push("dlopen: PhoenixFatClient mapped by Moth".to_string());
+            true
         }
     }
 
