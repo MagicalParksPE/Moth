@@ -14,7 +14,8 @@
 //! [`ios`], behind the off-by-default `ios-bridge` feature; it just calls
 //! [`process`]. See `docs/m2-bridge-bringup.md`.
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use moth_wire::{Direction, Frame};
 
@@ -154,6 +155,90 @@ pub fn process(direction: Direction, bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+/// A bounded, shareable ring of recent log lines — the capture buffer an
+/// on-device viewer reads (e.g. served over localhost to Safari, or written to
+/// the app's Documents so it shows in the Files app). Needed because a jailed
+/// iPhone with no computer has no easy way to read os_log.
+#[derive(Clone)]
+pub struct RingLog {
+    inner: Arc<Mutex<VecDeque<String>>>,
+    cap: usize,
+}
+
+impl RingLog {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::with_capacity(cap.min(1024)))),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn push(&self, line: impl Into<String>) {
+        if let Ok(mut q) = self.inner.lock() {
+            while q.len() >= self.cap {
+                q.pop_front();
+            }
+            q.push_back(line.into());
+        }
+    }
+
+    /// Oldest-to-newest copy of the current contents.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A sink that records a one-line summary of each frame into a [`RingLog`] and
+/// passes the frame unchanged. Pair with an on-device viewer during bring-up.
+pub struct BufferSink {
+    log: RingLog,
+    preview: usize,
+}
+
+impl BufferSink {
+    #[must_use]
+    pub fn new(log: RingLog) -> Self {
+        Self { log, preview: 32 }
+    }
+}
+
+impl Sink for BufferSink {
+    fn name(&self) -> &str {
+        "buffer"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        let n = frame.bytes.len().min(self.preview);
+        let hex: String = frame.bytes[..n]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.log.push(format!(
+            "{:?} {:?} len={} [{hex}]",
+            frame.direction,
+            frame.kind(),
+            frame.bytes.len()
+        ));
+        Action::Pass
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -225,5 +310,27 @@ mod tests {
         assert!(before >= 1);
         let out = process(Direction::HostToGuest, vec![0, 0, 0, 0, 9]);
         assert!(out.is_some(), "logger passes frames");
+    }
+
+    #[test]
+    fn ring_log_is_bounded_and_ordered() {
+        let log = RingLog::new(2);
+        log.push("a");
+        log.push("b");
+        log.push("c");
+        assert_eq!(log.snapshot(), vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(log.len(), 2);
+    }
+
+    #[test]
+    fn buffer_sink_captures_and_passes() {
+        let log = RingLog::new(8);
+        let mut c = SinkChain::new();
+        c.install(Box::new(BufferSink::new(log.clone())));
+        let out = c.run(frame()).unwrap();
+        assert_eq!(out.bytes, vec![1, 0, 0, 0], "frame passes unchanged");
+        let lines = log.snapshot();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("len=4"), "captured summary: {}", lines[0]);
     }
 }

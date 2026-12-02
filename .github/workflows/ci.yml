@@ -54,6 +54,17 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p moth-loader --release --target aarch64-apple-ios
+      # Publish the dylib so it can be downloaded straight to an iPhone (no Mac
+      # needed) and injected with Feather. See docs/m2-bringup-iphone.md.
+      - name: Collect libmoth.dylib
+        run: |
+          mkdir -p artifact
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-dylib-${{ github.sha }}
+          path: artifact/libmoth.dylib
+          if-no-files-found: error
 
   sdk:
     name: plugin SDK (typecheck • bundle)

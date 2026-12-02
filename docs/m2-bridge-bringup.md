@@ -1,5 +1,8 @@
 # M2 — bridge bring-up (on-device)
 
+> No Mac? See **`m2-bringup-iphone.md`** for the iPhone-only workflow and the
+> jailed-device constraints. This file covers the general concepts.
+
 Goal: see the guest↔host frames live, then intercept them. Everything below
 runs on your Mac and a device with the Moth-patched app; it cannot be done in
 cloud/CI. The decision logic (`moth_bridge::process` + the sink chain) is already
