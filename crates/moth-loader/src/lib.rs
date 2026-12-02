@@ -57,10 +57,91 @@ fn moth_ctor() {
             b"moth ctor ran\n",
         );
     }
+    // Select the Phoenix engine as early as possible — synchronously here in the
+    // constructor, before `main` and before Discord's launcher reads the
+    // preference. (Writing it later, after the launcher has chosen and recorded
+    // `legacy`, is overwritten — that was the bug.) Pure preference write.
+    unsafe { phoenix_launch::enable() };
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(500));
         boot();
     });
+}
+
+/// Set Discord's launcher engine preference to Phoenix, in the app-group suite
+/// `group.com.hammerandchisel.discord` (key `last_launch_client_key`). Written
+/// through NSUserDefaults (objc) so it lands in the shared defaults cache.
+/// Self-contained so the constructor can call it in every iOS build.
+#[cfg(target_os = "ios")]
+mod phoenix_launch {
+    use core::ffi::{c_char, c_void};
+
+    type Id = *const c_void;
+    type Sel = *const c_void;
+    type CFStringRef = *const c_void;
+    const KCF_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            enc: u32,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    unsafe fn cfstr(s: &str) -> CFStringRef {
+        match std::ffi::CString::new(s) {
+            Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
+            Err(_) => core::ptr::null(),
+        }
+    }
+
+    unsafe fn sel(s: &str) -> Sel {
+        std::ffi::CString::new(s)
+            .map(|c| sel_registerName(c.as_ptr()))
+            .unwrap_or(core::ptr::null())
+    }
+
+    pub unsafe fn enable() {
+        let msg_a: unsafe extern "C" fn(Id, Sel) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_b: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_c: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+
+        let clsname = match std::ffi::CString::new("NSUserDefaults") {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let cls = objc_getClass(clsname.as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let suite = cfstr("group.com.hammerandchisel.discord");
+        let key = cfstr("last_launch_client_key");
+        let val = cfstr("phoenix");
+        if suite.is_null() || key.is_null() || val.is_null() {
+            return;
+        }
+        let alloc = msg_a(cls, sel("alloc"));
+        let defaults = msg_b(alloc, sel("initWithSuiteName:"), suite as Id);
+        if !defaults.is_null() {
+            msg_c(defaults, sel("setObject:forKey:"), val as Id, key as Id);
+        }
+        CFRelease(suite);
+        CFRelease(key);
+        CFRelease(val);
+    }
 }
 
 /// Read-only reconnaissance + localhost viewer, wired at launch (iOS `recon`
