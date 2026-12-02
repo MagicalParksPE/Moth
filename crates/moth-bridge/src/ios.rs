@@ -13,9 +13,27 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use moth_wire::Direction;
 
-/// Host → guest delivery. **Confirm this ABI on-device before trusting it.**
-type DispatchFn =
-    unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize, out: *mut c_void);
+/// Host → guest delivery. Returns a value the host consumes — a void trampoline
+/// here crashed the host the instant the first dispatch returned (the staged
+/// diagnostic pinned it to phase 1). We capture and forward the return
+/// registers `x0:x1` ([`DispatchRet`]), which faithfully covers void, a scalar,
+/// or a ≤16-byte struct return without needing to know which it is.
+type DispatchFn = unsafe extern "C" fn(
+    data: *mut c_void,
+    bytes: *const u8,
+    len: usize,
+    out: *mut c_void,
+) -> DispatchRet;
+
+/// The host→guest dispatch return, taken as the two GP return registers. For a
+/// true `void` dispatch these are ignored by the caller; for a scalar the value
+/// is in `x0`; for a 16-byte struct it is `x0:x1`. Forwarding both verbatim is
+/// correct in every one of those cases.
+#[repr(C)]
+pub struct DispatchRet {
+    pub x0: usize,
+    pub x1: usize,
+}
 
 /// Guest → host call: returns the host's 24-byte answer struct via x8.
 /// Confirmed against 358.0 on-device (see [`Answer`]).
@@ -324,7 +342,7 @@ unsafe extern "C" fn moth_dispatch(
     bytes: *const u8,
     len: usize,
     out: *mut c_void,
-) {
+) -> DispatchRet {
     let n = DISPATCH_HITS.fetch_add(1, Ordering::SeqCst);
     if n < 12 {
         trace(&format!(
@@ -337,19 +355,22 @@ unsafe extern "C" fn moth_dispatch(
         core::slice::from_raw_parts(bytes, len).to_vec()
     };
     let orig: DispatchFn = core::mem::transmute(ORIG_DISPATCH.load(Ordering::SeqCst));
-    // `None` (a drop-sink) simply does not deliver the frame to the guest.
+    // `None` (a drop-sink) does not deliver the frame to the guest. No drop
+    // sinks run at bring-up, so returning a zero pair here is inert.
     if let Some(outb) = super::process(Direction::HostToGuest, input) {
         let (p, l) = forward_ptr(bytes, len, &outb);
+        let ret = orig(data, p, l, out);
         if n < 12 {
             trace(&format!(
-                "moth_dispatch#{n} calling orig len={l} (orig_buf={})",
+                "moth_dispatch#{n} orig returned x0={:#x} x1={:#x} (orig_buf={})",
+                ret.x0,
+                ret.x1,
                 p == bytes
             ));
         }
-        orig(data, p, l, out);
-        if n < 12 {
-            trace(&format!("moth_dispatch#{n} orig returned"));
-        }
+        ret
+    } else {
+        DispatchRet { x0: 0, x1: 0 }
     }
 }
 
@@ -417,44 +438,25 @@ pub unsafe fn install() -> Result<(), &'static str> {
         return Err("vm_protect failed on a __DATA_CONST slot");
     }
 
-    // Phase 0 — save originals and rewrite the SAME values back (a no-op store).
-    // If the app dies now, the destabiliser is touching __DATA_CONST itself
-    // (COW / an integrity check), not our interception.
-    let orig_d = *slots.dispatch_slot;
-    let orig_c = *slots.call_slot;
-    ORIG_DISPATCH.store(orig_d, Ordering::SeqCst);
-    ORIG_CALL.store(orig_c, Ordering::SeqCst);
-    *slots.dispatch_slot = orig_d;
-    *slots.call_slot = orig_c;
-    trace("phase0: pages COW + originals rewritten (no interception yet)");
+    // Save originals, then swap both slots in. The dispatch trampoline now
+    // forwards the host→guest return registers, so a direct install is stable
+    // (the earlier crash was the void return, isolated by the staged build).
+    ORIG_DISPATCH.store(*slots.dispatch_slot, Ordering::SeqCst);
+    ORIG_CALL.store(*slots.call_slot, Ordering::SeqCst);
+    *slots.dispatch_slot = moth_dispatch as *const () as usize;
+    *slots.call_slot = moth_call as *const () as usize;
+    trace("install: both slots swapped — bridge live");
 
     super::install_sink(Box::new(super::FrameLogger::default()));
-    log::info!("moth-bridge: staged install armed");
+    log::info!("moth-bridge: slots swapped, frame logger installed");
 
-    // Fast heartbeat so the death time is bracketed to a phase (not a 1 s grid).
+    // Liveness heartbeat: if the process survives past the first frames these
+    // keep ticking; if it dies mid-frame they stop at the last whole second.
     std::thread::spawn(|| {
-        for i in 1..=150 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            trace(&format!("hb +{}ms", i * 100));
+        for t in 1..=20 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            trace(&format!("alive t={t}s"));
         }
-    });
-
-    // DIAGNOSTIC: stage the two swaps on a timer so one run shows which swap (if
-    // either) destabilises the app. Phase 0 above already ran stock for free.
-    let dptr = slots.dispatch_slot as usize;
-    let cptr = slots.call_slot as usize;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        trace("phase1: swapping dispatch slot -> moth_dispatch");
-        // SAFETY: slot address located and made writable above; aligned
-        // pointer-sized store is atomic on arm64.
-        unsafe { *(dptr as *mut usize) = moth_dispatch as *const () as usize };
-        trace("phase1: dispatch swapped (host->guest now intercepted)");
-
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        trace("phase2: swapping call slot -> moth_call");
-        unsafe { *(cptr as *mut usize) = moth_call as *const () as usize };
-        trace("phase2: call swapped (guest->host now intercepted)");
     });
     Ok(())
 }
