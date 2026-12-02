@@ -11,8 +11,10 @@ default = []
 # WIP: the iOS vtable-swap glue. Off by default and never built in host CI
 # because it can only be compiled on macOS and validated on-device (M2). Enable
 # on your Mac while bringing the bridge up. See docs/m2-bridge-bringup.md.
-ios-bridge = []
+ios-bridge = ["dep:moth-locate", "dep:moth-sigscan"]
 
 [dependencies]
 moth-wire.workspace = true
 log.workspace = true
+moth-locate = { workspace = true, optional = true }
+moth-sigscan = { workspace = true, optional = true }

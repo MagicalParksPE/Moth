@@ -81,6 +81,12 @@ jobs:
           name: libmoth-recon-dylib-${{ github.sha }}
           path: artifact-recon/libmoth-recon.dylib
           if-no-files-found: ignore
+      # Best-effort compile of the device-only iOS bridge glue (vtable swap +
+      # locate_slots). Non-blocking: it can't be built off-macOS and is
+      # validated on-device, but compiling it here catches breakage early.
+      - name: Compile iOS bridge glue (best-effort)
+        continue-on-error: true
+        run: cargo build -p moth-bridge --features ios-bridge --target aarch64-apple-ios
 
   sdk:
     name: plugin SDK (typecheck • bundle)

@@ -13,6 +13,7 @@ members = [
     "crates/moth-bridge",
     "crates/moth-recon",
     "crates/moth-logview",
+    "crates/moth-locate",
     "crates/moth-host",
     "crates/moth-api",
     "crates/moth-runtime",
@@ -38,6 +39,7 @@ moth-api = { path = "crates/moth-api" }
 moth-bridge = { path = "crates/moth-bridge" }
 moth-recon = { path = "crates/moth-recon" }
 moth-logview = { path = "crates/moth-logview" }
+moth-locate = { path = "crates/moth-locate" }
 
 # Third-party (declared centrally; enable per crate)
 thiserror = "2"
