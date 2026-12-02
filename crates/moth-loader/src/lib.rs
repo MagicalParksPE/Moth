@@ -19,10 +19,13 @@ pub fn boot() {
     // slots and sees frames, so the taps are inert elsewhere.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::MethodTap::new(log.clone(), 0x34)));
-    // Raw-payload capture on the key-command channel (0x23), which carries the
-    // not-yet-decoded array/nested tags — full hex to extend the TLV grammar.
+    // Gap-finder: capture the full hex of any host-call payload that only
+    // decodes partially, so the next unproven TLV tag surfaces on any channel.
     #[cfg(feature = "bridge")]
-    moth_bridge::install_sink(Box::new(moth_bridge::RawTap::new(log.clone(), 0x23, 192)));
+    moth_bridge::install_sink(Box::new(moth_bridge::RawTap::truncated_only(
+        log.clone(),
+        512,
+    )));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",

@@ -325,21 +325,38 @@ impl Sink for MethodTap {
     }
 }
 
-/// Capture tap: logs the **full payload hex** (up to `max` bytes) of frames on
-/// one `opcode`, so the still-unproven TLV type tags (arrays, nested objects)
-/// can be decoded from complete bytes rather than a 32-byte preview. Also
-/// reports where [`moth_wire::tlv::decode_object`] stopped, to show exactly
-/// which tag needs grammar work. Observe-only.
+/// Capture tap: logs the **full payload hex** (up to `max` bytes) of selected
+/// host-call frames, so still-unproven TLV type tags can be decoded from
+/// complete bytes rather than a preview. Scope it to one `opcode`, or pass
+/// `None` to auto-capture the *next grammar gap* — any object that decodes only
+/// partially (`truncated`), on whatever channel. Each line reports where
+/// [`moth_wire::tlv::decode_object`] stopped. Observe-only.
 pub struct RawTap {
     log: RingLog,
-    opcode: u16,
+    opcode: Option<u16>,
     max: usize,
 }
 
 impl RawTap {
+    /// Capture one specific opcode.
     #[must_use]
     pub fn new(log: RingLog, opcode: u16, max: usize) -> Self {
-        Self { log, opcode, max }
+        Self {
+            log,
+            opcode: Some(opcode),
+            max,
+        }
+    }
+
+    /// Capture any host-call frame whose payload decodes only partially — i.e.
+    /// the next unproven tag, wherever it turns up.
+    #[must_use]
+    pub fn truncated_only(log: RingLog, max: usize) -> Self {
+        Self {
+            log,
+            opcode: None,
+            max,
+        }
     }
 }
 
@@ -349,21 +366,32 @@ impl Sink for RawTap {
     }
 
     fn on_frame(&mut self, frame: &Frame) -> Action {
-        if frame.header().and_then(|h| h.opcode) == Some(self.opcode) {
-            let p = frame.payload();
+        let Some(h) = frame.header() else {
+            return Action::Pass; // UI-op batch or unknown envelope — skip
+        };
+        let p = frame.payload();
+        let decoded = moth_wire::tlv::decode_object(p);
+        let capture = match self.opcode {
+            Some(op) => h.opcode == Some(op),
+            // Gap-capture mode: only frames we could not fully decode.
+            None => decoded.as_ref().is_some_and(|o| o.truncated),
+        };
+        if capture {
             let n = p.len().min(self.max);
             let hex: String = p[..n]
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let decoded = moth_wire::tlv::decode_object(p).map_or_else(
+            let state = decoded.map_or_else(
                 || "none".to_string(),
                 |o| format!("{}f t={}", o.fields.len(), o.truncated),
             );
+            let op = h
+                .opcode
+                .map_or_else(|| "-".to_string(), |o| format!("{o:#04x}"));
             self.log.push(format!(
-                "raw op={:#04x} plen={} decoded={decoded} [{hex}{}]",
-                self.opcode,
+                "raw op={op} plen={} decoded={state} [{hex}{}]",
                 p.len(),
                 if p.len() > n { " …" } else { "" },
             ));
@@ -514,13 +542,26 @@ mod tests {
         let mut c = SinkChain::new();
         c.install(Box::new(RawTap::new(log.clone(), 0x23, 192)));
         assert_eq!(
-            c.run(f).unwrap().bytes.len(),
+            c.run(f.clone()).unwrap().bytes.len(),
             35,
             "raw tap passes unchanged"
         );
         let line = &log.snapshot()[0];
         assert!(line.contains("raw op=0x23"), "{line}");
         assert!(line.contains("t=true"), "reports the truncation: {line}");
+
+        // Gap-finder mode captures the same (partially-decoding) frame…
+        let log2 = RingLog::new(8);
+        let mut c2 = SinkChain::new();
+        c2.install(Box::new(RawTap::truncated_only(log2.clone(), 512)));
+        c2.run(f).unwrap();
+        assert_eq!(log2.len(), 1, "gap-finder captures a truncated frame");
+        // …but ignores a fully-decoding one.
+        let log3 = RingLog::new(8);
+        let mut c3 = SinkChain::new();
+        c3.install(Box::new(RawTap::truncated_only(log3.clone(), 512)));
+        c3.run(account_frame()).unwrap();
+        assert_eq!(log3.len(), 0, "gap-finder ignores fully-decoded frames");
     }
 
     #[test]
