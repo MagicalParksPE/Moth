@@ -82,35 +82,9 @@ mod recon {
     }
 
     pub fn start(log: RingLog) {
-        log.push("recon: scanning PhoenixFatClient __TEXT…");
-        // PhoenixFatClient isn't a direct load of the main binary — it's pulled
-        // in indirectly and may appear a little after launch. Poll for it (~5s)
-        // rather than checking once; only NotLoaded is retried.
-        let mut outcome = Err(ReconErr::NotLoaded);
-        for _ in 0..20 {
-            outcome = unsafe { phoenix_text_slice() };
-            if !matches!(outcome, Err(ReconErr::NotLoaded)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        match outcome {
-            Ok(slice) => {
-                let report = moth_recon::analyze(slice);
-                for line in report.render() {
-                    log.push(line);
-                }
-            }
-            Err(e) => {
-                log.push(format!("recon: {e}"));
-                unsafe { dump_images(&log) };
-            }
-        }
-
-        // Bridge bring-up, staged (see docs/m2-ondevice-runbook.md). Done before
-        // the viewer starts so a swap is installed as early as possible.
-        bringup_bridge(&log);
-
+        // Bring up the output channels first so the log is live immediately,
+        // then wait for PhoenixFatClient (it loads indirectly, after the core
+        // initialises — often only once the app is past the splash/login).
         match moth_logview::serve(log.clone(), "127.0.0.1:8787") {
             Ok(v) => log.push(format!("viewer: open http://{} in Safari", v.addr)),
             Err(e) => log.push(format!("viewer: failed to start: {e}")),
@@ -127,6 +101,56 @@ mod recon {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
             });
             log.push("files: mirroring log to Documents/moth.log".to_string());
+        }
+
+        wait_for_phoenix_then_recon(&log);
+    }
+
+    /// Wait (up to ~120s, with heartbeats) for `PhoenixFatClient` to load, then
+    /// scan its `__TEXT` and run the bridge bring-up. The framework is pulled in
+    /// indirectly, so interacting with the app (logging in, opening a channel)
+    /// is what triggers it; this keeps the output live while waiting.
+    fn wait_for_phoenix_then_recon(log: &RingLog) {
+        log.push("recon: waiting for PhoenixFatClient to load…");
+        const STEP_MS: u32 = 500;
+        const MAX_MS: u32 = 120_000;
+        let mut waited = 0u32;
+        let slice = loop {
+            match unsafe { phoenix_text_slice() } {
+                Ok(s) => break Some(s),
+                Err(ReconErr::NotLoaded) => {
+                    if waited >= MAX_MS {
+                        break None;
+                    }
+                    if waited > 0 && waited % 10_000 == 0 {
+                        log.push(format!(
+                            "recon: still waiting for PhoenixFatClient ({}s) — try using the app…",
+                            waited / 1000
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(STEP_MS as u64));
+                    waited += STEP_MS;
+                }
+                Err(e) => {
+                    log.push(format!("recon: {e}"));
+                    break None;
+                }
+            }
+        };
+        match slice {
+            Some(s) => {
+                log.push("recon: PhoenixFatClient loaded — scanning __TEXT");
+                let report = moth_recon::analyze(s);
+                for line in report.render() {
+                    log.push(line);
+                }
+                // Bridge bring-up (locate/swap) now that the framework is mapped.
+                bringup_bridge(log);
+            }
+            None => {
+                log.push("recon: gave up waiting for PhoenixFatClient");
+                unsafe { dump_images(log) };
+            }
         }
     }
 
