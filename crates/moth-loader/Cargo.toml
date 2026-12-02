@@ -15,6 +15,15 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # Read-only recon + localhost log viewer, wired at launch. Debug/bring-up build.
 recon = ["dep:moth-recon", "dep:moth-logview", "dep:moth-macho"]
+# On-device locator check (read-only): at launch, resolve the two bridge slots
+# with moth-locate and log their addresses to the viewer — nothing is swapped.
+# Implies `recon` (needs the viewer) and the device-only moth-bridge glue.
+locate = ["recon", "moth-bridge/ios-bridge"]
+# Perform the vtable swap (calls moth_bridge::ios::install()). Implies `locate`.
+# Device-only and higher-risk: the trampoline ABIs are unverified until
+# confirmed on-device — see docs/m2-ondevice-runbook.md. A bad ABI can crash
+# Discord; recovery is removing the injected dylib (use the recon/locate build).
+bridge = ["locate"]
 
 [dependencies]
 moth-bridge.workspace = true

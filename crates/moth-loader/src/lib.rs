@@ -20,12 +20,13 @@ pub fn boot() {
         moth_bridge::installed_sinks()
     );
 
+    // In a `recon` build this scans the image and starts the viewer; a `locate`
+    // build also logs the resolved bridge slots, and a `bridge` build performs
+    // the vtable swap (moth_bridge::ios::install). See docs/m2-ondevice-runbook.md.
     #[cfg(all(target_os = "ios", feature = "recon"))]
     recon::start(log);
     #[cfg(not(all(target_os = "ios", feature = "recon")))]
     let _ = log; // viewer + image recon only run in an iOS `recon` build
-
-    // TODO(M2): once the bridge slots are located, call moth_bridge::ios::install().
 }
 
 /// iOS launch hook. A `ctor`-style constructor calls `boot()` as early as
@@ -66,9 +67,38 @@ mod recon {
             }
             None => log.push("recon: PhoenixFatClient not found / unparseable"),
         }
+
+        // Bridge bring-up, staged (see docs/m2-ondevice-runbook.md). Done before
+        // the viewer starts so a swap is installed as early as possible.
+        bringup_bridge(&log);
+
         match moth_logview::serve(log.clone(), "127.0.0.1:8787") {
             Ok(v) => log.push(format!("viewer: open http://{} in Safari", v.addr)),
             Err(e) => log.push(format!("viewer: failed to start: {e}")),
+        }
+    }
+
+    /// Resolve the bridge slots (and, in a `bridge` build, swap them). Read-only
+    /// in a `locate` build; a no-op in a plain `recon` build. Every outcome is
+    /// pushed to the viewer log, including the error path (originals untouched).
+    #[allow(unused_variables)]
+    fn bringup_bridge(log: &RingLog) {
+        #[cfg(feature = "locate")]
+        match unsafe { moth_bridge::ios::locate_slots() } {
+            Ok(slots) => log.push(format!(
+                "locate: dispatch_slot={:p} call_slot={:p} (compare to static analysis)",
+                slots.dispatch_slot, slots.call_slot
+            )),
+            Err(e) => log.push(format!("locate: failed: {e} (no swap attempted)")),
+        }
+
+        #[cfg(feature = "bridge")]
+        {
+            log.push("bridge: installing vtable swap (install)…");
+            match unsafe { moth_bridge::ios::install() } {
+                Ok(()) => log.push("bridge: slots swapped — frames below are live"),
+                Err(e) => log.push(format!("bridge: install failed, originals intact: {e}")),
+            }
         }
     }
 

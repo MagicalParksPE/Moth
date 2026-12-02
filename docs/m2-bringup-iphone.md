@@ -3,7 +3,8 @@
 For bringing the bridge up with just an iPhone (tested target: iPhone 17 Pro Max,
 iOS 27.0.1), sideloading with Feather + a distribution/developer cert, no
 computer. Read `m2-bridge-bringup.md` for the general concepts; this file is the
-constraints and the workflow that fit a jailed device.
+constraints and the workflow that fit a jailed device. For the exact ordered
+steps with the prebuilt dylibs, follow **`m2-ondevice-runbook.md`**.
 
 ## What a non-jailbroken iPhone allows — and forbids
 
@@ -28,10 +29,16 @@ GitHub Actions' macOS runners are your build machine. CI builds `moth-loader`
 for `aarch64-apple-ios` and uploads two artifacts (`.github/workflows/ci.yml`):
 
 - `libmoth-dylib-<sha>` — the plain loader.
-- `libmoth-recon-dylib-<sha>` — a **recon build** (`--features recon`) that, at
-  launch, scans PhoenixFatClient read-only and starts the localhost log viewer.
-  Use this one for bring-up. (It's a best-effort CI build — the iOS dyld glue is
-  compiled on the macOS runner but validated on-device.)
+- `libmoth-recon-dylib-<sha>` — **recon** (`--features recon`): at launch, scans
+  PhoenixFatClient read-only and starts the localhost log viewer.
+- `libmoth-locate-dylib-<sha>` — **locate** (`--features locate`): recon + logs
+  the two resolved bridge-slot addresses (still read-only, swaps nothing).
+- `libmoth-bridge-dylib-<sha>` — **bridge** (`--features bridge`): recon + locate
+  + the vtable swap (`install()`), tracing live frames.
+
+Use them in that order (see `m2-ondevice-runbook.md`). The locate/bridge builds
+are best-effort CI steps — the device-only glue is compiled on the macOS runner
+but validated on-device.
 
 On your phone: open the latest run on github.com → **Artifacts** → download the
 artifact → the Files app unzips it to a `.dylib`.
@@ -88,8 +95,12 @@ This is the real M2 work, done **read-only** since you can't inline-hook:
   just not `Interceptor.attach`. Put its `.js` in the app's Documents (Script
   mode resolves a relative `path` there) and have it serve findings over a
   localhost socket.
-- From the dumps, derive a `moth_sigscan::Pattern` that yields exactly the two
-  slots, and the slot ABIs. Fill `moth_bridge::ios::locate_slots`.
+- This is how `moth_bridge::ios::locate_slots` was derived, and it is now
+  **implemented** — a structural `moth_sigscan::Pattern` (`moth-locate::BOX_SIG`)
+  that yields exactly the two slots, validated against 357.0 and 358.0. The
+  `locate` build runs it on-device and logs the addresses; you only need this
+  discovery loop again if a future build stops matching (runbook "If a build
+  moves"). The slot *ABIs* are still unverified — confirm them at Step 6.
 
 ## Step 6 — Intercept
 
