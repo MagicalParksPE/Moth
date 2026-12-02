@@ -120,6 +120,21 @@ mod recon {
             user: CFStringRef,
             host: CFStringRef,
         ) -> CFTypeRef;
+        fn CFPreferencesSetValue(
+            key: CFStringRef,
+            value: CFTypeRef,
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        );
+        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
+    }
+
+    unsafe fn cfstr(s: &str) -> CFStringRef {
+        match std::ffi::CString::new(s) {
+            Ok(c) => CFStringCreateWithCString(core::ptr::null(), c.as_ptr(), KCF_UTF8),
+            Err(_) => core::ptr::null(),
+        }
     }
 
     unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
@@ -208,6 +223,42 @@ mod recon {
         dump_defaults_domain(log, kCFPreferencesCurrentApplication, "app");
     }
 
+    /// Auto-enable Phoenix: set `last_launch_client_key = "phoenix"` in the
+    /// app-group suite. Discord reads it at launch and runs the legacy (RN)
+    /// client when it's "legacy", so this takes effect on the next hard launch.
+    /// Idempotent; runs every boot so a health-fallback to "legacy" is re-armed.
+    unsafe fn enable_phoenix_launch(log: &RingLog) {
+        let app = cfstr("group.com.hammerandchisel.discord");
+        let key = cfstr("last_launch_client_key");
+        let val = cfstr("phoenix");
+        if app.is_null() || key.is_null() || val.is_null() {
+            log.push("enable: CFString allocation failed".to_string());
+            return;
+        }
+        let user = kCFPreferencesCurrentUser;
+        let host = kCFPreferencesAnyHost;
+        let prev = CFPreferencesCopyValue(key, app, user, host);
+        let prev_s = if prev.is_null() {
+            "<nil>".to_string()
+        } else {
+            let d = CFCopyDescription(prev);
+            let s = cfstring_to_rust(d).unwrap_or_else(|| "<?>".to_string());
+            if !d.is_null() {
+                CFRelease(d);
+            }
+            CFRelease(prev);
+            s
+        };
+        CFPreferencesSetValue(key, val, app, user, host);
+        let synced = CFPreferencesSynchronize(app, user, host) != 0;
+        log.push(format!(
+            "enable: last_launch_client_key {prev_s} -> \"phoenix\" (sync={synced}); restart to apply"
+        ));
+        CFRelease(app);
+        CFRelease(key);
+        CFRelease(val);
+    }
+
     pub fn start(log: RingLog) {
         // Bring up the output channels first so the log is live immediately,
         // then wait for PhoenixFatClient (it loads indirectly, after the core
@@ -230,9 +281,12 @@ mod recon {
             log.push("files: mirroring log to Documents/moth.log".to_string());
         }
 
-        // Step 1 of Phoenix launch enablement: capture the exact launch
-        // preference key + current value so auto-enable can write it back.
-        unsafe { dump_phoenix_defaults(&log) };
+        // Phoenix launch enablement: log the current launch preference, then
+        // auto-enable Phoenix (write it back). Takes effect on the next launch.
+        unsafe {
+            dump_phoenix_defaults(&log);
+            enable_phoenix_launch(&log);
+        }
 
         wait_for_phoenix_then_recon(&log);
     }
