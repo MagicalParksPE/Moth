@@ -65,6 +65,22 @@ jobs:
           name: libmoth-dylib-${{ github.sha }}
           path: artifact/libmoth.dylib
           if-no-files-found: error
+      # Best-effort: the --features recon build includes the iOS dyld glue that
+      # can't be compiled off-macOS, so it's non-blocking. If it compiles, the
+      # recon/viewer dylib is published for on-device bring-up.
+      - name: Build + collect recon dylib (best-effort)
+        continue-on-error: true
+        run: |
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features recon
+          mkdir -p artifact-recon
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact-recon/libmoth-recon.dylib
+      - name: Upload recon dylib
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-recon-dylib-${{ github.sha }}
+          path: artifact-recon/libmoth-recon.dylib
+          if-no-files-found: ignore
 
   sdk:
     name: plugin SDK (typecheck • bundle)

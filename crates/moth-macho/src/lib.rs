@@ -43,18 +43,41 @@ pub struct Dylib {
 }
 
 #[derive(Clone, Debug)]
+pub struct Segment {
+    pub name: String,
+    pub vmaddr: u64,
+    pub vmsize: u64,
+    pub fileoff: u64,
+    pub filesize: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct MachO {
     pub ncmds: u32,
     pub sizeofcmds: u32,
     /// Lowest non-zero section file offset: the end of usable header padding.
     pub first_section_offset: u64,
     pub dylibs: Vec<Dylib>,
+    pub segments: Vec<Segment>,
 }
 
 fn rd_u32(b: &[u8], at: usize) -> Result<u32, MachoError> {
     b.get(at..at + 4)
         .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
         .ok_or(MachoError::Truncated("u32"))
+}
+
+fn rd_u64(b: &[u8], at: usize) -> Result<u64, MachoError> {
+    b.get(at..at + 8)
+        .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        .ok_or(MachoError::Truncated("u64"))
+}
+
+/// Read a NUL-padded fixed-width C string (e.g. a 16-byte segname).
+fn rd_cstr(b: &[u8], at: usize, max: usize) -> String {
+    let raw = b.get(at..at + max).unwrap_or(&[]);
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
 /// Parse the header, load commands and dylib list of a thin arm64 Mach-O.
@@ -70,6 +93,7 @@ pub fn parse(bytes: &[u8]) -> Result<MachO, MachoError> {
     let sizeofcmds = rd_u32(bytes, 20)?;
 
     let mut dylibs = Vec::new();
+    let mut segments = Vec::new();
     let mut first_section_offset = u64::MAX;
     let mut cursor = HEADER_SIZE;
     for _ in 0..ncmds {
@@ -94,6 +118,13 @@ pub fn parse(bytes: &[u8]) -> Result<MachO, MachoError> {
                 });
             }
             LC_SEGMENT_64 => {
+                segments.push(Segment {
+                    name: rd_cstr(bytes, cursor + 8, 16),
+                    vmaddr: rd_u64(bytes, cursor + 24)?,
+                    vmsize: rd_u64(bytes, cursor + 32)?,
+                    fileoff: rd_u64(bytes, cursor + 40)?,
+                    filesize: rd_u64(bytes, cursor + 48)?,
+                });
                 let nsects = rd_u32(bytes, cursor + 64)?;
                 for i in 0..nsects as usize {
                     let sec = cursor + SEG64_SECTIONS_OFFSET + i * SECTION64_SIZE;
@@ -116,6 +147,7 @@ pub fn parse(bytes: &[u8]) -> Result<MachO, MachoError> {
         sizeofcmds,
         first_section_offset,
         dylibs,
+        segments,
     })
 }
 
@@ -211,6 +243,8 @@ mod tests {
         assert_eq!(m0.ncmds, 1);
         assert_eq!(m0.first_section_offset, 0x200);
         assert!(m0.dylibs.is_empty());
+        assert_eq!(m0.segments.len(), 1);
+        assert_eq!(m0.segments[0].name, "__TEXT");
 
         let name = "@executable_path/Frameworks/libmoth.dylib";
         let patched = inject_weak_dylib(&base, name).unwrap();

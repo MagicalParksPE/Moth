@@ -11,6 +11,8 @@ members = [
     "crates/moth-sigscan",
     "crates/moth-loader",
     "crates/moth-bridge",
+    "crates/moth-recon",
+    "crates/moth-logview",
     "crates/moth-host",
     "crates/moth-api",
     "crates/moth-runtime",
@@ -33,8 +35,9 @@ moth-wire = { path = "crates/moth-wire" }
 moth-macho = { path = "crates/moth-macho" }
 moth-sigscan = { path = "crates/moth-sigscan" }
 moth-api = { path = "crates/moth-api" }
-moth-host = { path = "crates/moth-host" }
 moth-bridge = { path = "crates/moth-bridge" }
+moth-recon = { path = "crates/moth-recon" }
+moth-logview = { path = "crates/moth-logview" }
 
 # Third-party (declared centrally; enable per crate)
 thiserror = "2"
