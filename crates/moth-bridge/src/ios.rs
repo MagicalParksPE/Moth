@@ -407,41 +407,54 @@ pub unsafe fn install() -> Result<(), &'static str> {
         slots.dispatch_slot, slots.call_slot
     ));
 
-    // Dispatch slot: make the __DATA_CONST page writable, then swap.
-    let kr = unprotect(slots.dispatch_slot as usize, 8);
-    trace(&format!("install: unprotect dispatch kr={kr}"));
-    if kr != 0 {
-        return Err("vm_protect failed on dispatch slot (__DATA_CONST)");
+    // Make both __DATA_CONST pages writable up front.
+    let kr_d = unprotect(slots.dispatch_slot as usize, 8);
+    let kr_c = unprotect(slots.call_slot as usize, 8);
+    trace(&format!(
+        "install: unprotect dispatch kr={kr_d} call kr={kr_c}"
+    ));
+    if kr_d != 0 || kr_c != 0 {
+        return Err("vm_protect failed on a __DATA_CONST slot");
     }
-    ORIG_DISPATCH.store(*slots.dispatch_slot, Ordering::SeqCst);
-    trace("install: saved orig dispatch");
-    *slots.dispatch_slot = moth_dispatch as *const () as usize;
-    trace("install: wrote dispatch slot");
 
-    // Call slot: same dance.
-    let kr = unprotect(slots.call_slot as usize, 8);
-    trace(&format!("install: unprotect call kr={kr}"));
-    if kr != 0 {
-        // Roll the dispatch swap back so the guest is left untouched.
-        *slots.dispatch_slot = ORIG_DISPATCH.load(Ordering::SeqCst);
-        return Err("vm_protect failed on call slot (__DATA_CONST)");
-    }
-    ORIG_CALL.store(*slots.call_slot, Ordering::SeqCst);
-    trace("install: saved orig call");
-    *slots.call_slot = moth_call as *const () as usize;
-    trace("install: wrote call slot — swap complete");
+    // Phase 0 — save originals and rewrite the SAME values back (a no-op store).
+    // If the app dies now, the destabiliser is touching __DATA_CONST itself
+    // (COW / an integrity check), not our interception.
+    let orig_d = *slots.dispatch_slot;
+    let orig_c = *slots.call_slot;
+    ORIG_DISPATCH.store(orig_d, Ordering::SeqCst);
+    ORIG_CALL.store(orig_c, Ordering::SeqCst);
+    *slots.dispatch_slot = orig_d;
+    *slots.call_slot = orig_c;
+    trace("phase0: pages COW + originals rewritten (no interception yet)");
 
     super::install_sink(Box::new(super::FrameLogger::default()));
-    log::info!("moth-bridge: slots swapped, frame logger installed");
+    log::info!("moth-bridge: staged install armed");
 
-    // Liveness heartbeat: synchronous breadcrumbs independent of the 250 ms
-    // viewer mirror, so moth-bridge.txt alone shows whether the process keeps
-    // running past the first frames (if it dies mid-frame, heartbeats stop).
+    // Fast heartbeat so the death time is bracketed to a phase (not a 1 s grid).
     std::thread::spawn(|| {
-        for t in 1..=20 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            trace(&format!("alive t={t}s"));
+        for i in 1..=150 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            trace(&format!("hb +{}ms", i * 100));
         }
+    });
+
+    // DIAGNOSTIC: stage the two swaps on a timer so one run shows which swap (if
+    // either) destabilises the app. Phase 0 above already ran stock for free.
+    let dptr = slots.dispatch_slot as usize;
+    let cptr = slots.call_slot as usize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        trace("phase1: swapping dispatch slot -> moth_dispatch");
+        // SAFETY: slot address located and made writable above; aligned
+        // pointer-sized store is atomic on arm64.
+        unsafe { *(dptr as *mut usize) = moth_dispatch as *const () as usize };
+        trace("phase1: dispatch swapped (host->guest now intercepted)");
+
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        trace("phase2: swapping call slot -> moth_call");
+        unsafe { *(cptr as *mut usize) = moth_call as *const () as usize };
+        trace("phase2: call swapped (guest->host now intercepted)");
     });
     Ok(())
 }
