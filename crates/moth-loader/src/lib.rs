@@ -83,14 +83,28 @@ mod recon {
 
     pub fn start(log: RingLog) {
         log.push("recon: scanning PhoenixFatClient __TEXT…");
-        match unsafe { phoenix_text_slice() } {
-            Some(slice) => {
+        // PhoenixFatClient isn't a direct load of the main binary — it's pulled
+        // in indirectly and may appear a little after launch. Poll for it (~5s)
+        // rather than checking once; only NotLoaded is retried.
+        let mut outcome = Err(ReconErr::NotLoaded);
+        for _ in 0..20 {
+            outcome = unsafe { phoenix_text_slice() };
+            if !matches!(outcome, Err(ReconErr::NotLoaded)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        match outcome {
+            Ok(slice) => {
                 let report = moth_recon::analyze(slice);
                 for line in report.render() {
                     log.push(line);
                 }
             }
-            None => log.push("recon: PhoenixFatClient not found / unparseable"),
+            Err(e) => {
+                log.push(format!("recon: {e}"));
+                unsafe { dump_images(&log) };
+            }
         }
 
         // Bridge bring-up, staged (see docs/m2-ondevice-runbook.md). Done before
@@ -146,14 +160,62 @@ mod recon {
     /// # Safety
     /// Reads dyld image tables and forms a slice over mapped memory; valid only
     /// while the image stays loaded (it does, for the process lifetime).
-    unsafe fn phoenix_text_slice() -> Option<&'static [u8]> {
-        let hdr = find_image("PhoenixFatClient")?;
+    enum ReconErr {
+        NotLoaded,
+        Parse,
+        NoText,
+    }
+
+    impl core::fmt::Display for ReconErr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                ReconErr::NotLoaded => write!(f, "PhoenixFatClient not loaded (after ~5s)"),
+                ReconErr::Parse => write!(f, "PhoenixFatClient header parse failed"),
+                ReconErr::NoText => write!(f, "PhoenixFatClient has no __TEXT segment"),
+            }
+        }
+    }
+
+    unsafe fn phoenix_text_slice() -> Result<&'static [u8], ReconErr> {
+        let hdr = find_image("PhoenixFatClient").ok_or(ReconErr::NotLoaded)?;
         // sizeofcmds lives at offset 20 of mach_header_64.
         let sizeofcmds = core::ptr::read_unaligned(hdr.add(20).cast::<u32>()) as usize;
         let header_region = core::slice::from_raw_parts(hdr, 32 + sizeofcmds);
-        let macho = moth_macho::parse(header_region).ok()?;
-        let text = macho.segments.iter().find(|s| s.name == "__TEXT")?;
-        Some(core::slice::from_raw_parts(hdr, text.vmsize as usize))
+        let macho = moth_macho::parse(header_region).map_err(|_| ReconErr::Parse)?;
+        let text = macho
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .ok_or(ReconErr::NoText)?;
+        Ok(core::slice::from_raw_parts(hdr, text.vmsize as usize))
+    }
+
+    /// Diagnostic: list the loaded images whose path hints at Discord/Phoenix, so
+    /// a failed lookup shows what's actually mapped (and under what name).
+    unsafe fn dump_images(log: &RingLog) {
+        let count = _dyld_image_count();
+        log.push(format!("recon: {count} images loaded; framework matches:"));
+        let mut shown = 0;
+        for i in 0..count {
+            let name_ptr = _dyld_get_image_name(i);
+            if name_ptr.is_null() {
+                continue;
+            }
+            let name = CStr::from_ptr(name_ptr).to_string_lossy();
+            if name.contains("Phoenix")
+                || name.contains("FatClient")
+                || name.contains("Discord.app/Frameworks")
+            {
+                log.push(format!("  [{i}] {name}"));
+                shown += 1;
+                if shown >= 30 {
+                    break;
+                }
+            }
+        }
+        if shown == 0 {
+            log.push("  (nothing matched Phoenix/FatClient/Frameworks)".to_string());
+        }
     }
 
     unsafe fn find_image(needle: &str) -> Option<*const u8> {
