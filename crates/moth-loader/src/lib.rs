@@ -29,13 +29,27 @@ pub fn boot() {
     let _ = log; // viewer + image recon only run in an iOS `recon` build
 }
 
-/// iOS launch hook. A `ctor`-style constructor calls `boot()` as early as
-/// possible — before the Phoenix guest initialises — so the bridge swap sees
-/// the first frame. Wired up at M1 bring-up.
+/// iOS launch hook (manual symbol). Prefer the auto-run [`moth_ctor`] below;
+/// this stays for anything that wants to trigger `boot()` explicitly.
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn moth_loader_main() {
     boot();
+}
+
+/// Auto-run constructor. dyld runs this the moment Discord loads the injected
+/// dylib — this is what actually starts Moth. The real work runs on a spawned
+/// thread after a short delay: calling dyld image APIs or binding a socket from
+/// *inside* a dyld initializer can deadlock on dyld's own lock, and the delay
+/// lets app startup settle and `PhoenixFatClient` finish loading. (A `bridge`
+/// build's vtable swap therefore lands shortly after launch, not at t=0.)
+#[cfg(target_os = "ios")]
+#[ctor::ctor]
+fn moth_ctor() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        boot();
+    });
 }
 
 /// Read-only reconnaissance + localhost viewer, wired at launch (iOS `recon`
@@ -75,6 +89,19 @@ mod recon {
         match moth_logview::serve(log.clone(), "127.0.0.1:8787") {
             Ok(v) => log.push(format!("viewer: open http://{} in Safari", v.addr)),
             Err(e) => log.push(format!("viewer: failed to start: {e}")),
+        }
+
+        // Second output channel: mirror the log to the app's Documents folder so
+        // it's readable in the Files app even if the localhost viewer can't be
+        // reached (needs Feather's "Files app support"). Refreshes ~1 Hz.
+        if let Ok(home) = std::env::var("HOME") {
+            let path = format!("{home}/Documents/moth.log");
+            let log2 = log.clone();
+            std::thread::spawn(move || loop {
+                let _ = std::fs::write(&path, log2.snapshot().join("\n"));
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            });
+            log.push("files: mirroring log to Documents/moth.log".to_string());
         }
     }
 

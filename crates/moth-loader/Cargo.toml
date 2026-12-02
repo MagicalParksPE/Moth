@@ -31,3 +31,8 @@ log.workspace = true
 moth-recon = { workspace = true, optional = true }
 moth-logview = { workspace = true, optional = true }
 moth-macho = { workspace = true, optional = true }
+
+# iOS-only: registers a dyld load-time constructor (__mod_init_func) so the
+# injected dylib actually runs when Discord loads it. Not needed on host.
+[target.'cfg(target_os = "ios")'.dependencies]
+ctor = "0.2"
