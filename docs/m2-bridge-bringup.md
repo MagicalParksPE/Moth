@@ -1,6 +1,7 @@
 # M2 — bridge bring-up (on-device)
 
-> No Mac? See **`m2-bringup-iphone.md`** for the iPhone-only workflow and the
+> Just want the ordered steps? Follow **`m2-ondevice-runbook.md`** (iPhone-only,
+> uses the prebuilt CI dylibs). No Mac? **`m2-bringup-iphone.md`** covers the
 > jailed-device constraints. This file covers the general concepts.
 
 Goal: see the guest↔host frames live, then intercept them. Everything below
@@ -57,12 +58,15 @@ Before swapping anything, confirm against the disassembly:
   arm64 a struct return comes back via `x8`; verify `cap`/`ptr`/`len` ordering
   and sizes. Fix `crates/moth-bridge/src/ios.rs` to match.
 
-## 3. Fill `locate_slots` and swap
+## 3. Locate the slots and swap
 
-Implement `locate_slots()` to return the two writable slot addresses (via your
-signatures). `install()` then saves the originals and writes the Moth
-trampolines in. Call `install()` from the loader's constructor **before the
-guest initialises** so you see the first frame.
+`locate_slots()` is **implemented** (`moth-locate`'s structural `BOX_SIG` +
+`adrp/add` decoders, validated in CI against 357.0 and 358.0); it returns the
+two writable slot addresses. The loader calls it for you: a `locate` build logs
+the resolved addresses (read-only), and a `bridge` build then has `install()`
+save the originals and write the Moth trampolines in, from the loader's
+constructor **before the guest initialises** so you see the first frame. Verify
+the resolve on-device (runbook Stage B) before trusting the swap.
 
 ## 4. Validate with the frame logger
 

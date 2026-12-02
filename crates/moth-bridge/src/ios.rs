@@ -180,9 +180,9 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
 pub unsafe fn install() -> Result<(), &'static str> {
     let slots = locate_slots()?;
     ORIG_DISPATCH.store(*slots.dispatch_slot, Ordering::SeqCst);
-    *slots.dispatch_slot = moth_dispatch as usize;
+    *slots.dispatch_slot = moth_dispatch as *const () as usize;
     ORIG_CALL.store(*slots.call_slot, Ordering::SeqCst);
-    *slots.call_slot = moth_call as usize;
+    *slots.call_slot = moth_call as *const () as usize;
 
     super::install_sink(Box::new(super::FrameLogger::default()));
     log::info!("moth-bridge: slots swapped, frame logger installed");

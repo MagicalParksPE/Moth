@@ -81,12 +81,37 @@ jobs:
           name: libmoth-recon-dylib-${{ github.sha }}
           path: artifact-recon/libmoth-recon.dylib
           if-no-files-found: ignore
-      # Best-effort compile of the device-only iOS bridge glue (vtable swap +
-      # locate_slots). Non-blocking: it can't be built off-macOS and is
-      # validated on-device, but compiling it here catches breakage early.
-      - name: Compile iOS bridge glue (best-effort)
+      # --features locate: recon + read-only bridge-slot resolution (logs the
+      # two slot addresses to the viewer; swaps nothing). On-device locator check.
+      - name: Build + collect locate dylib (best-effort)
         continue-on-error: true
-        run: cargo build -p moth-bridge --features ios-bridge --target aarch64-apple-ios
+        run: |
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features locate
+          mkdir -p artifact-locate
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact-locate/libmoth-locate.dylib
+      - name: Upload locate dylib
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-locate-dylib-${{ github.sha }}
+          path: artifact-locate/libmoth-locate.dylib
+          if-no-files-found: ignore
+      # --features bridge: recon + locate + the vtable swap (install()). The
+      # interception build. Device-only and validated on-device — see
+      # docs/m2-ondevice-runbook.md.
+      - name: Build + collect bridge dylib (best-effort)
+        continue-on-error: true
+        run: |
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features bridge
+          mkdir -p artifact-bridge
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact-bridge/libmoth-bridge.dylib
+      - name: Upload bridge dylib
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-bridge-dylib-${{ github.sha }}
+          path: artifact-bridge/libmoth-bridge.dylib
+          if-no-files-found: ignore
 
   sdk:
     name: plugin SDK (typecheck • bundle)
