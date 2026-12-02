@@ -68,10 +68,11 @@ fn moth_ctor() {
     });
 }
 
-/// Set Discord's launcher engine preference to Phoenix, in the app-group suite
-/// `group.com.hammerandchisel.discord` (key `last_launch_client_key`). Written
-/// through NSUserDefaults (objc) so it lands in the shared defaults cache.
-/// Self-contained so the constructor can call it in every iOS build.
+/// Force Discord's launcher to boot Phoenix: set `launch_client = "phoenix"` in
+/// the `discord_fat_client` defaults suite and reset `unhealthy_phoenix_launches`
+/// to 0 (so the health-fallback doesn't drop back to React Native). This mirrors
+/// the engine-selection the reference mod performs. Written through NSUserDefaults
+/// (objc). Self-contained so the constructor can call it in every iOS build.
 #[cfg(target_os = "ios")]
 mod phoenix_launch {
     use core::ffi::{c_char, c_void};
@@ -116,7 +117,9 @@ mod phoenix_launch {
             core::mem::transmute(objc_msgSend as *const ());
         let msg_b: unsafe extern "C" fn(Id, Sel, Id) -> Id =
             core::mem::transmute(objc_msgSend as *const ());
-        let msg_c: unsafe extern "C" fn(Id, Sel, Id, Id) =
+        let msg_obj: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            core::mem::transmute(objc_msgSend as *const ());
+        let msg_int: unsafe extern "C" fn(Id, Sel, i64, Id) =
             core::mem::transmute(objc_msgSend as *const ());
 
         let clsname = match std::ffi::CString::new("NSUserDefaults") {
@@ -127,20 +130,28 @@ mod phoenix_launch {
         if cls.is_null() {
             return;
         }
-        let suite = cfstr("group.com.hammerandchisel.discord");
-        let key = cfstr("last_launch_client_key");
-        let val = cfstr("phoenix");
-        if suite.is_null() || key.is_null() || val.is_null() {
+        let suite = cfstr("discord_fat_client");
+        let client_key = cfstr("launch_client");
+        let phoenix = cfstr("phoenix");
+        let unhealthy_key = cfstr("unhealthy_phoenix_launches");
+        if suite.is_null() || client_key.is_null() || phoenix.is_null() || unhealthy_key.is_null() {
             return;
         }
         let alloc = msg_a(cls, sel("alloc"));
         let defaults = msg_b(alloc, sel("initWithSuiteName:"), suite as Id);
         if !defaults.is_null() {
-            msg_c(defaults, sel("setObject:forKey:"), val as Id, key as Id);
+            msg_obj(
+                defaults,
+                sel("setObject:forKey:"),
+                phoenix as Id,
+                client_key as Id,
+            );
+            msg_int(defaults, sel("setInteger:forKey:"), 0, unhealthy_key as Id);
         }
         CFRelease(suite);
-        CFRelease(key);
-        CFRelease(val);
+        CFRelease(client_key);
+        CFRelease(phoenix);
+        CFRelease(unhealthy_key);
     }
 }
 
@@ -348,25 +359,25 @@ mod recon {
     /// app's own domain, and log what we find. Pure read — sets nothing.
     unsafe fn dump_phoenix_defaults(log: &RingLog) {
         log.push("defaults: reading Phoenix launch preference…".to_string());
-        if let Ok(group_id) = std::ffi::CString::new("group.com.hammerandchisel.discord") {
-            let group = CFStringCreateWithCString(core::ptr::null(), group_id.as_ptr(), KCF_UTF8);
-            dump_defaults_domain(log, group, "group.com.hammerandchisel.discord");
-            if !group.is_null() {
-                CFRelease(group);
+        for suite_name in ["discord_fat_client", "group.com.hammerandchisel.discord"] {
+            if let Ok(id) = std::ffi::CString::new(suite_name) {
+                let suite = CFStringCreateWithCString(core::ptr::null(), id.as_ptr(), KCF_UTF8);
+                dump_defaults_domain(log, suite, suite_name);
+                if !suite.is_null() {
+                    CFRelease(suite);
+                }
             }
         }
         dump_defaults_domain(log, kCFPreferencesCurrentApplication, "app");
     }
 
-    /// Auto-enable Phoenix: set `last_launch_client_key = "phoenix"` in the
-    /// app-group suite. Discord reads it at launch and runs the legacy (RN)
-    /// client when it's "legacy", so this takes effect on the next hard launch.
-    /// Idempotent; runs every boot so a health-fallback to "legacy" is re-armed.
+    /// Re-assert the engine preference late (the constructor sets it before
+    /// `main`; this re-arms it after boot in case the launcher rewrote it).
+    /// `launch_client = "phoenix"` in the `discord_fat_client` suite.
     unsafe fn enable_phoenix_launch(log: &RingLog) {
-        let app = cfstr("group.com.hammerandchisel.discord");
-        let key = cfstr("last_launch_client_key");
-        let val = cfstr("phoenix");
-        if app.is_null() || key.is_null() || val.is_null() {
+        let app = cfstr("discord_fat_client");
+        let key = cfstr("launch_client");
+        if app.is_null() || key.is_null() {
             log.push("enable: CFString allocation failed".to_string());
             return;
         }
@@ -386,16 +397,10 @@ mod recon {
         };
         CFRelease(app);
         CFRelease(key);
-        CFRelease(val);
 
-        // Write through NSUserDefaults so it lands in Discord's live cache.
-        let ok = ns_set_suite_string(
-            "group.com.hammerandchisel.discord",
-            "last_launch_client_key",
-            "phoenix",
-        );
+        let ok = ns_set_suite_string("discord_fat_client", "launch_client", "phoenix");
         log.push(format!(
-            "enable: last_launch_client_key {prev_s} -> \"phoenix\" via NSUserDefaults (ok={ok}); hard-restart to apply"
+            "enable: discord_fat_client/launch_client {prev_s} -> \"phoenix\" (ok={ok})"
         ));
     }
 
