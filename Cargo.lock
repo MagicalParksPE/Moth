@@ -26,6 +26,8 @@ name = "moth-bridge"
 version = "0.0.0"
 dependencies = [
  "log",
+ "moth-locate",
+ "moth-sigscan",
  "moth-wire",
 ]
 
@@ -42,6 +44,14 @@ dependencies = [
  "moth-logview",
  "moth-macho",
  "moth-recon",
+]
+
+[[package]]
+name = "moth-locate"
+version = "0.0.0"
+dependencies = [
+ "moth-sigscan",
+ "thiserror",
 ]
 
 [[package]]

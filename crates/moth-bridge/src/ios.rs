@@ -39,12 +39,95 @@ pub struct Slots {
     pub call_slot: *mut usize,
 }
 
-/// TODO(M2, on-device): locate the guest `dispatch` slot and the host `call`
-/// slot. Derive a `moth_sigscan::Pattern` for each over the loaded
-/// `PhoenixFatClient` image (not a fixed offset), or read them from a known
-/// struct. Returns the two writable slot addresses. See the bring-up guide.
-pub fn locate_slots() -> Result<Slots, &'static str> {
-    Err("bridge slots not yet located on-device; see docs/m2-bridge-bringup.md")
+extern "C" {
+    fn _dyld_image_count() -> u32;
+    fn _dyld_get_image_name(index: u32) -> *const core::ffi::c_char;
+    fn _dyld_get_image_header(index: u32) -> *const c_void;
+}
+
+/// Locate the guest `dispatch` and host `call` vtable slots in the live
+/// `PhoenixFatClient`, using the structural signature + decoders from
+/// `moth-locate` (validated against 357.0 and 358.0). Returns the two writable
+/// slot addresses.
+///
+/// # Safety
+/// Reads dyld image tables and mapped code/data; valid while the image is
+/// loaded (the process lifetime).
+pub unsafe fn locate_slots() -> Result<Slots, &'static str> {
+    let base = find_image("PhoenixFatClient").ok_or("PhoenixFatClient not loaded")?;
+    let text_len = text_vmsize(base).ok_or("no __TEXT in PhoenixFatClient")?;
+    let text = core::slice::from_raw_parts(base as *const u8, text_len);
+
+    let pat =
+        moth_sigscan::Pattern::parse(moth_locate::BOX_SIG).map_err(|_| "bad box signature")?;
+    let m = match pat.find_all(text).as_slice() {
+        [one] => *one,
+        [] => return Err("bridge box signature not found"),
+        _ => return Err("bridge box signature not unique"),
+    };
+
+    // On the mapped image the adrp PC is base-relative, so passing the runtime
+    // PC yields the mapped vtable address directly (adrp is PC-relative; the
+    // image base is page-aligned).
+    let host_at = m + moth_locate::HOST_ADRP_AT;
+    let guest_at = m + moth_locate::GUEST_ADRP_AT;
+    let host_vtable = moth_locate::decode_adrp_add(text, host_at, (base + host_at) as u64)
+        .ok_or("host vtable adrp/add")? as usize;
+    let guest_vtable = moth_locate::decode_adrp_add(text, guest_at, (base + guest_at) as u64)
+        .ok_or("guest vtable adrp/add")? as usize;
+
+    // Light shape check (Rust vtable size/align sentinels) before swapping.
+    if *((guest_vtable + 0x08) as *const u64) != 0x18
+        || *((guest_vtable + 0x10) as *const u64) != 0x08
+    {
+        return Err("guest vtable shape check failed");
+    }
+
+    Ok(Slots {
+        dispatch_slot: (guest_vtable + moth_locate::DISPATCH_OFF) as *mut usize,
+        call_slot: (host_vtable + moth_locate::CALL_OFF) as *mut usize,
+    })
+}
+
+/// Find a loaded image whose path contains `needle`; returns its page-aligned
+/// mach_header address.
+unsafe fn find_image(needle: &str) -> Option<usize> {
+    for i in 0.._dyld_image_count() {
+        let name = _dyld_get_image_name(i);
+        if name.is_null() {
+            continue;
+        }
+        if core::ffi::CStr::from_ptr(name)
+            .to_string_lossy()
+            .contains(needle)
+        {
+            return Some(_dyld_get_image_header(i) as usize);
+        }
+    }
+    None
+}
+
+/// Read the `__TEXT` segment's vmsize from a mapped mach_header, to bound the
+/// code scan to actually-mapped memory.
+unsafe fn text_vmsize(base: usize) -> Option<usize> {
+    let hdr = base as *const u8;
+    let rd32 = |off: usize| core::ptr::read_unaligned(hdr.add(off).cast::<u32>());
+    let ncmds = rd32(16);
+    let mut cursor = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd32(cursor);
+        let sz = rd32(cursor + 4) as usize;
+        if cmd == 0x19 {
+            let name = core::slice::from_raw_parts(hdr.add(cursor + 8), 16);
+            if name.starts_with(b"__TEXT\0") {
+                return Some(
+                    core::ptr::read_unaligned(hdr.add(cursor + 32).cast::<u64>()) as usize,
+                );
+            }
+        }
+        cursor += sz;
+    }
+    None
 }
 
 /// Trampoline installed in the guest's `dispatch` slot (host → guest).
