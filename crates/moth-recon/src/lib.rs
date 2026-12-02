@@ -10,9 +10,12 @@
 use moth_macho::Segment;
 use moth_sigscan::Pattern;
 
-/// Access-gate evaluator entry prologue (build 124398). Not unique on its own
-/// (a common field-load idiom), so recon reports *all* matches; the two gate
-/// sites are picked out from them.
+/// Access-gate evaluator entry prologue — **357.0 / build 124398 only**. It has
+/// a baked-in immediate and gets **0 matches on 358.0**, so do not rely on it
+/// cross-build (see `docs/builds.md`). Even on 357 it is not unique (a common
+/// field-load idiom), so recon reports *all* matches; the two gate sites are
+/// picked out from them. A durable locator must anchor on build-stable
+/// structure, not a prologue like this.
 pub const GATE_PROLOGUE: &str = "08 9d 90 52 08 00 08 8b";
 
 /// Result of analysing an image. `render` turns it into log lines.
