@@ -24,12 +24,17 @@ discovery is done **read-only**.
 
 ## Step 1 — Build the dylib without a Mac
 
-GitHub Actions' macOS runners are your build machine. CI already builds
-`moth-loader` for `aarch64-apple-ios` and now **uploads `libmoth.dylib` as an
-artifact** (`.github/workflows/ci.yml`). On your phone: open the latest green run
-on github.com → **Artifacts** → download `libmoth-dylib-<sha>` → the Files app
-unzips it. Even today's near-empty loader is worth injecting once to prove your
-Feather sign/inject pipeline end-to-end before the real logic lands.
+GitHub Actions' macOS runners are your build machine. CI builds `moth-loader`
+for `aarch64-apple-ios` and uploads two artifacts (`.github/workflows/ci.yml`):
+
+- `libmoth-dylib-<sha>` — the plain loader.
+- `libmoth-recon-dylib-<sha>` — a **recon build** (`--features recon`) that, at
+  launch, scans PhoenixFatClient read-only and starts the localhost log viewer.
+  Use this one for bring-up. (It's a best-effort CI build — the iOS dyld glue is
+  compiled on the macOS runner but validated on-device.)
+
+On your phone: open the latest run on github.com → **Artifacts** → download the
+artifact → the Files app unzips it to a `.dylib`.
 
 ## Step 2 — Inject and sign with Feather
 
@@ -60,19 +65,24 @@ A jailed phone with no computer can't read os_log easily, so Moth captures into 
 
 - **Files app** — write the ring to `Documents/moth-frames.log`; read it in Files
   (needs Step 2's Files support). Simplest.
-- **localhost viewer** — a tiny HTTP server in the loader serving the ring at
-  `http://127.0.0.1:8787`, opened in Safari. Nicer for a live tail.
-
-Both are small additions on top of the existing `RingLog`/`BufferSink` (not wired
-into the loader yet — the next build step).
+- **localhost viewer** — the recon build runs a tiny HTTP server
+  (`moth-logview`) serving the ring at **`http://127.0.0.1:8787`**; open it in
+  Safari for an auto-refreshing live tail. This is wired now.
+- **Files app** — alternatively, write the ring to `Documents/` and read it in
+  Files (still a small addition).
 
 ## Step 5 — Discover the bridge slots (read-only)
 
 This is the real M2 work, done **read-only** since you can't inline-hook:
 
-- Have the loader scan the loaded `PhoenixFatClient` image (reads only — allowed)
-  for the two guest/host vtables and dump candidate addresses + nearby bytes to
-  the RingLog/viewer.
+- The recon build already does the first pass: at launch it scans
+  `PhoenixFatClient`'s mapped `__TEXT` (reads only — allowed) and logs the
+  segment map, linked dylibs, and every match of the access-gate prologue
+  signature to the viewer. Open `http://127.0.0.1:8787` in Safari to read it.
+  (On the real binary that prologue matches ~46 sites; the two gate evaluators
+  are among them — a worked anchor for widening the scan toward the bridge.)
+- Extend `moth-recon` with more `(label, pattern)` signatures to hunt the two
+  guest/host vtables and dump candidate addresses + nearby bytes to the viewer.
 - Frida-gadget (Script mode, `qjs` runtime, `code_signing: "required"`) can help
   *read/scan* too — `Module.enumerate..`, `Memory.scan`, reading vtable words —
   just not `Interceptor.attach`. Put its `.js` in the app's Documents (Script

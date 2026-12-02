@@ -11,10 +11,14 @@ publish = false
 name = "moth"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Read-only recon + localhost log viewer, wired at launch. Debug/bring-up build.
+recon = ["dep:moth-recon", "dep:moth-logview", "dep:moth-macho"]
+
 [dependencies]
 moth-bridge.workspace = true
-moth-host.workspace = true
 log.workspace = true
-
-[target.'cfg(target_os = "ios")'.dependencies]
-# iOS-only runtime deps (objc/mach bindings, ctor) are added at M1/M2.
+moth-recon = { workspace = true, optional = true }
+moth-logview = { workspace = true, optional = true }
+moth-macho = { workspace = true, optional = true }
