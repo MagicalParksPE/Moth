@@ -227,17 +227,24 @@ impl Sink for BufferSink {
         // raw hex preview for anything we don't recognise.
         let meta = match frame.header() {
             Some(h) => {
-                let toks = moth_wire::printable_tokens(frame.payload(), 3);
                 let op = h
                     .opcode
                     .map_or_else(|| "-".to_string(), |o| format!("{o:#04x}"));
                 let seq = h.seq.map_or_else(|| "-".to_string(), |s| format!("{s:#x}"));
-                let tokens = if toks.is_empty() {
-                    String::new()
-                } else {
-                    format!(" tokens={toks:?}")
+                // Prefer the structured object decode; fall back to raw string
+                // tokens when the payload isn't a (decodable) object.
+                let body = match moth_wire::tlv::decode_object(frame.payload()) {
+                    Some(obj) => format!(" obj={}", obj.summary()),
+                    None => {
+                        let toks = moth_wire::printable_tokens(frame.payload(), 3);
+                        if toks.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" tokens={toks:?}")
+                        }
+                    }
                 };
-                format!("op={op} seq={seq} plen={}{tokens}", h.declared_len)
+                format!("op={op} seq={seq} plen={}{body}", h.declared_len)
             }
             None => {
                 let n = frame.bytes.len().min(self.preview);
@@ -312,6 +319,53 @@ impl Sink for MethodTap {
             self.log.push(format!(
                 "tap op={:#04x} {:?} seq={seq} tokens={toks:?}",
                 self.opcode, frame.direction,
+            ));
+        }
+        Action::Pass
+    }
+}
+
+/// Capture tap: logs the **full payload hex** (up to `max` bytes) of frames on
+/// one `opcode`, so the still-unproven TLV type tags (arrays, nested objects)
+/// can be decoded from complete bytes rather than a 32-byte preview. Also
+/// reports where [`moth_wire::tlv::decode_object`] stopped, to show exactly
+/// which tag needs grammar work. Observe-only.
+pub struct RawTap {
+    log: RingLog,
+    opcode: u16,
+    max: usize,
+}
+
+impl RawTap {
+    #[must_use]
+    pub fn new(log: RingLog, opcode: u16, max: usize) -> Self {
+        Self { log, opcode, max }
+    }
+}
+
+impl Sink for RawTap {
+    fn name(&self) -> &str {
+        "raw-tap"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.header().and_then(|h| h.opcode) == Some(self.opcode) {
+            let p = frame.payload();
+            let n = p.len().min(self.max);
+            let hex: String = p[..n]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let decoded = moth_wire::tlv::decode_object(p).map_or_else(
+                || "none".to_string(),
+                |o| format!("{}f t={}", o.fields.len(), o.truncated),
+            );
+            self.log.push(format!(
+                "raw op={:#04x} plen={} decoded={decoded} [{hex}{}]",
+                self.opcode,
+                p.len(),
+                if p.len() > n { " …" } else { "" },
             ));
         }
         Action::Pass
@@ -442,6 +496,31 @@ mod tests {
             "tap logged tokens: {}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn raw_tap_logs_full_payload_and_decode_state() {
+        // op=0x23 frame whose object has one int field then an unproven tag.
+        let f = Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![
+                0x01, 0x00, 0x23, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x13, 0x00,
+                0x00, 0x00, // header: op=0x23, plen=19
+                0x08, 0x02, 0x00, 0x00, 0x00, 0xa1, 0x01, 0x03, 0x0d, 0x00, 0x00, 0x00, 0x14, 0x03,
+                0x07, 0x02, 0x00, 0x00, 0x00, // one int field, then tag 0x07 (unknown)
+            ],
+        };
+        let log = RingLog::new(8);
+        let mut c = SinkChain::new();
+        c.install(Box::new(RawTap::new(log.clone(), 0x23, 192)));
+        assert_eq!(
+            c.run(f).unwrap().bytes.len(),
+            35,
+            "raw tap passes unchanged"
+        );
+        let line = &log.snapshot()[0];
+        assert!(line.contains("raw op=0x23"), "{line}");
+        assert!(line.contains("t=true"), "reports the truncation: {line}");
     }
 
     #[test]
