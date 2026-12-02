@@ -85,6 +85,129 @@ mod recon {
 
     const RTLD_NOW: c_int = 2;
 
+    // --- CoreFoundation (CFPreferences) FFI, for reading the Phoenix launch
+    // preference. Opaque CF types are modelled as thin pointers. ---
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    const KCF_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    #[allow(non_upper_case_globals)]
+    extern "C" {
+        static kCFPreferencesCurrentApplication: CFStringRef;
+        static kCFPreferencesCurrentUser: CFStringRef;
+        static kCFPreferencesAnyUser: CFStringRef;
+        static kCFPreferencesAnyHost: CFStringRef;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFCopyDescription(cf: CFTypeRef) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(arr: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFPreferencesCopyKeyList(
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        ) -> CFArrayRef;
+        fn CFPreferencesCopyValue(
+            key: CFStringRef,
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        ) -> CFTypeRef;
+    }
+
+    unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0i8; 2048];
+        if CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, KCF_UTF8) != 0 {
+            Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    }
+
+    /// Dump the launch-related keys of one preferences domain to the log. This
+    /// is how we learn the exact `phoenixLaunchClient` key and its current value
+    /// without guessing — the auto-enable step then writes it back.
+    unsafe fn dump_defaults_domain(log: &RingLog, app: CFStringRef, label: &str) {
+        if app.is_null() {
+            return;
+        }
+        let (mut user, mut host) = (kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        let mut keys = CFPreferencesCopyKeyList(app, user, host);
+        if keys.is_null() {
+            user = kCFPreferencesAnyUser;
+            host = kCFPreferencesAnyHost;
+            keys = CFPreferencesCopyKeyList(app, user, host);
+        }
+        if keys.is_null() {
+            log.push(format!("defaults[{label}]: none readable"));
+            return;
+        }
+        let n = CFArrayGetCount(keys);
+        log.push(format!(
+            "defaults[{label}]: {n} keys; launch/phoenix matches:"
+        ));
+        let mut shown = 0;
+        for i in 0..n {
+            let k = CFArrayGetValueAtIndex(keys, i) as CFStringRef;
+            let name = match cfstring_to_rust(k) {
+                Some(s) => s,
+                None => continue,
+            };
+            let low = name.to_lowercase();
+            if low.contains("phoenix")
+                || low.contains("launch")
+                || low.contains("client")
+                || low.contains("healthy")
+            {
+                let val = CFPreferencesCopyValue(k, app, user, host);
+                let desc = if val.is_null() {
+                    "<nil>".to_string()
+                } else {
+                    let d = CFCopyDescription(val);
+                    let s = cfstring_to_rust(d).unwrap_or_else(|| "<undescribable>".to_string());
+                    if !d.is_null() {
+                        CFRelease(d);
+                    }
+                    CFRelease(val);
+                    s
+                };
+                log.push(format!("  {name} = {desc}"));
+                shown += 1;
+                if shown >= 40 {
+                    break;
+                }
+            }
+        }
+        if shown == 0 {
+            log.push(format!("  (no launch/phoenix keys in [{label}])"));
+        }
+        CFRelease(keys);
+    }
+
+    /// Read the Phoenix launch preference from both the app-group suite and the
+    /// app's own domain, and log what we find. Pure read — sets nothing.
+    unsafe fn dump_phoenix_defaults(log: &RingLog) {
+        log.push("defaults: reading Phoenix launch preference…".to_string());
+        if let Ok(group_id) = std::ffi::CString::new("group.com.hammerandchisel.discord") {
+            let group = CFStringCreateWithCString(core::ptr::null(), group_id.as_ptr(), KCF_UTF8);
+            dump_defaults_domain(log, group, "group.com.hammerandchisel.discord");
+            if !group.is_null() {
+                CFRelease(group);
+            }
+        }
+        dump_defaults_domain(log, kCFPreferencesCurrentApplication, "app");
+    }
+
     pub fn start(log: RingLog) {
         // Bring up the output channels first so the log is live immediately,
         // then wait for PhoenixFatClient (it loads indirectly, after the core
@@ -106,6 +229,10 @@ mod recon {
             });
             log.push("files: mirroring log to Documents/moth.log".to_string());
         }
+
+        // Step 1 of Phoenix launch enablement: capture the exact launch
+        // preference key + current value so auto-enable can write it back.
+        unsafe { dump_phoenix_defaults(&log) };
 
         wait_for_phoenix_then_recon(&log);
     }
