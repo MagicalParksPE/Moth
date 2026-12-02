@@ -223,18 +223,97 @@ impl Sink for BufferSink {
     }
 
     fn on_frame(&mut self, frame: &Frame) -> Action {
-        let n = frame.bytes.len().min(self.preview);
-        let hex: String = frame.bytes[..n]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        // Decoded envelope fields when the header parses; falls back to the
+        // raw hex preview for anything we don't recognise.
+        let meta = match frame.header() {
+            Some(h) => {
+                let toks = moth_wire::printable_tokens(frame.payload(), 3);
+                let op = h
+                    .opcode
+                    .map_or_else(|| "-".to_string(), |o| format!("{o:#04x}"));
+                let seq = h.seq.map_or_else(|| "-".to_string(), |s| format!("{s:#x}"));
+                let tokens = if toks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" tokens={toks:?}")
+                };
+                format!("op={op} seq={seq} plen={}{tokens}", h.declared_len)
+            }
+            None => {
+                let n = frame.bytes.len().min(self.preview);
+                let hex: String = frame.bytes[..n]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("[{hex}]")
+            }
+        };
         self.log.push(format!(
-            "{:?} {:?} len={} [{hex}]",
+            "{:?} {:?} len={} {meta}",
             frame.direction,
             frame.kind(),
             frame.bytes.len()
         ));
+        Action::Pass
+    }
+}
+
+/// The first *matching* sink: watches one channel `opcode` (optionally scoped
+/// to one `direction`) and logs each matching frame's decoded header and string
+/// tokens, passing it through unchanged. It proves typed matching end-to-end on
+/// the live bridge without altering traffic — the safe precursor to a sink that
+/// rewrites or drops a matched method.
+pub struct MethodTap {
+    log: RingLog,
+    opcode: u16,
+    direction: Option<Direction>,
+}
+
+impl MethodTap {
+    #[must_use]
+    pub fn new(log: RingLog, opcode: u16) -> Self {
+        Self {
+            log,
+            opcode,
+            direction: None,
+        }
+    }
+
+    /// Scope the tap to a single direction.
+    #[must_use]
+    pub fn on(mut self, direction: Direction) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+
+    /// Does this frame match the tap's direction + opcode filter?
+    #[must_use]
+    pub fn matches(&self, frame: &Frame) -> bool {
+        if self.direction.is_some_and(|d| d != frame.direction) {
+            return false;
+        }
+        frame.header().and_then(|h| h.opcode) == Some(self.opcode)
+    }
+}
+
+impl Sink for MethodTap {
+    fn name(&self) -> &str {
+        "method-tap"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.matches(frame) {
+            let toks = moth_wire::printable_tokens(frame.payload(), 3);
+            let seq = frame
+                .header()
+                .and_then(|h| h.seq)
+                .map_or_else(|| "-".to_string(), |s| format!("{s:#x}"));
+            self.log.push(format!(
+                "tap op={:#04x} {:?} seq={seq} tokens={toks:?}",
+                self.opcode, frame.direction,
+            ));
+        }
         Action::Pass
     }
 }
@@ -332,5 +411,47 @@ mod tests {
         let lines = log.snapshot();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("len=4"), "captured summary: {}", lines[0]);
+    }
+
+    // A real guest→host frame: op=0x34 (a store/settings channel), with the
+    // string arg "account" in the payload.
+    fn account_frame() -> Frame {
+        Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![
+                0x01, 0x00, 0x34, 0x00, 0xd9, 0x00, 0x00, 0x00, 0x8c, 0x00, 0x00, 0x00, 0x13, 0x00,
+                0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x95, 0x01, 0x06, 0x07, 0x00, 0x00, 0x00,
+                b'a', b'c', b'c', b'o', b'u', b'n', b't',
+            ],
+        }
+    }
+
+    #[test]
+    fn method_tap_matches_opcode_and_logs() {
+        let log = RingLog::new(8);
+        let tap = MethodTap::new(log.clone(), 0x34);
+        assert!(tap.matches(&account_frame()));
+        let mut c = SinkChain::new();
+        c.install(Box::new(MethodTap::new(log.clone(), 0x34)));
+        let out = c.run(account_frame()).unwrap();
+        assert_eq!(out.bytes.len(), 35, "tap passes the frame unchanged");
+        let lines = log.snapshot();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("account"),
+            "tap logged tokens: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn method_tap_ignores_other_opcodes_and_directions() {
+        let log = RingLog::new(8);
+        // Different opcode → no match.
+        assert!(!MethodTap::new(log.clone(), 0x39).matches(&account_frame()));
+        // Right opcode but scoped to the other direction → no match.
+        assert!(!MethodTap::new(log.clone(), 0x34)
+            .on(Direction::HostToGuest)
+            .matches(&account_frame()));
     }
 }
