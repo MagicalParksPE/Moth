@@ -18,7 +18,10 @@ type DispatchFn =
     unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize, out: *mut c_void);
 
 /// Guest → host call. Returns the host's answer buffer. **Confirm ABI + the
-/// `Answer` layout (arm64 returns this struct via x8) on-device.**
+/// `Answer` layout (arm64 returns this struct via x8) on-device.** The live
+/// trampoline currently probes the return via a wider landing buffer (see
+/// [`moth_call`]); this alias documents the intended final shape.
+#[allow(dead_code)]
 type CallFn = unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize) -> Answer;
 
 /// Host-call answer. Field layout is a best guess from the reference mods;
@@ -347,17 +350,33 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
     } else {
         core::slice::from_raw_parts(bytes, len).to_vec()
     };
-    let orig: CallFn = core::mem::transmute(ORIG_CALL.load(Ordering::SeqCst));
+    // Probe landing: give `orig` a 64-byte sret buffer so that if the real
+    // answer struct is wider than our 24-byte `Answer` guess, it cannot smash
+    // our stack. We dump the raw words to learn the true field layout, then
+    // return the first 24 bytes outward (same width the caller set up for us).
+    #[repr(C)]
+    struct Land([u64; 8]);
+    type CallProbe = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> Land;
+
+    let orig: CallProbe = core::mem::transmute(ORIG_CALL.load(Ordering::SeqCst));
     match super::process(Direction::GuestToHost, input) {
         Some(outb) => {
             if n < 3 {
                 trace(&format!("moth_call#{n} calling orig len={}", outb.len()));
             }
-            let a = orig(data, outb.as_ptr(), outb.len());
+            let land = orig(data, outb.as_ptr(), outb.len());
             if n < 3 {
-                trace(&format!("moth_call#{n} orig returned len={}", a.len));
+                let w = &land.0;
+                trace(&format!(
+                    "moth_call#{n} orig returned words=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]",
+                    w[0], w[1], w[2], w[3], w[4], w[5]
+                ));
             }
-            a
+            Answer {
+                cap: land.0[0] as usize,
+                ptr: land.0[1] as *mut u8,
+                len: land.0[2] as usize,
+            }
         }
         // Dropped: return an empty answer. TODO(M2): confirm the host tolerates
         // a zero answer here, or synthesise a valid empty response.
@@ -409,5 +428,15 @@ pub unsafe fn install() -> Result<(), &'static str> {
 
     super::install_sink(Box::new(super::FrameLogger::default()));
     log::info!("moth-bridge: slots swapped, frame logger installed");
+
+    // Liveness heartbeat: synchronous breadcrumbs independent of the 250 ms
+    // viewer mirror, so moth-bridge.txt alone shows whether the process keeps
+    // running past the first frames (if it dies mid-frame, heartbeats stop).
+    std::thread::spawn(|| {
+        for t in 1..=20 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            trace(&format!("alive t={t}s"));
+        }
+    });
     Ok(())
 }
