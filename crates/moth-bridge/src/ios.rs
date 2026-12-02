@@ -33,6 +33,11 @@ pub struct Answer {
 static ORIG_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CALL: AtomicUsize = AtomicUsize::new(0);
 
+// First few calls through each trampoline leave a disk breadcrumb so a
+// first-frame ABI fault is pinpointed; steady-state frames are not traced.
+static DISPATCH_HITS: AtomicUsize = AtomicUsize::new(0);
+static CALL_HITS: AtomicUsize = AtomicUsize::new(0);
+
 /// Addresses of the two writable vtable slots to swap.
 pub struct Slots {
     pub dispatch_slot: *mut usize,
@@ -43,6 +48,59 @@ extern "C" {
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_name(index: u32) -> *const core::ffi::c_char;
     fn _dyld_get_image_header(index: u32) -> *const c_void;
+}
+
+// Mach VM protection — the two vtables live in `__DATA_CONST`, which dyld
+// remaps read-only after applying fixups. A plain `*slot = …` write faults.
+// `mprotect` alone is not enough: dyld lowers the region's *max* protection to
+// read-only, so we must request `VM_PROT_COPY`, which forces a private
+// copy-on-write mapping we are allowed to make writable. This is a data page,
+// not code, so W^X on jailed iOS does not apply.
+const VM_PROT_READ: i32 = 0x1;
+const VM_PROT_WRITE: i32 = 0x2;
+const VM_PROT_COPY: i32 = 0x10;
+const IOS_PAGE: usize = 0x4000; // 16 KiB on arm64 iOS
+
+extern "C" {
+    static mach_task_self_: u32;
+    fn vm_protect(
+        target_task: u32,
+        address: usize,
+        size: usize,
+        set_maximum: i32,
+        new_protection: i32,
+    ) -> i32;
+}
+
+/// Make the page(s) containing `[addr, addr+len)` writable via copy-on-write.
+/// Returns the mach `kern_return_t` (0 == KERN_SUCCESS).
+unsafe fn unprotect(addr: usize, len: usize) -> i32 {
+    let start = addr & !(IOS_PAGE - 1);
+    let end = (addr + len + IOS_PAGE - 1) & !(IOS_PAGE - 1);
+    vm_protect(
+        mach_task_self_,
+        start,
+        end - start,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+    )
+}
+
+/// Append one crash-resilient breadcrumb to `Documents/moth-bridge.txt`. Each
+/// call opens, writes and closes the file, so the line is on disk before the
+/// next statement runs — unlike the 1 Hz viewer mirror, this survives a fault
+/// on the very next instruction. Used to pinpoint exactly where the swap dies.
+pub(crate) fn trace(step: &str) {
+    if let Ok(home) = std::env::var("HOME") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{home}/Documents/moth-bridge.txt"))
+        {
+            let _ = writeln!(f, "{step}");
+        }
+    }
 }
 
 /// Locate the guest `dispatch` and host `call` vtable slots in the live
@@ -245,6 +303,12 @@ unsafe extern "C" fn moth_dispatch(
     len: usize,
     out: *mut c_void,
 ) {
+    let n = DISPATCH_HITS.fetch_add(1, Ordering::SeqCst);
+    if n < 3 {
+        trace(&format!(
+            "moth_dispatch#{n} enter data={data:p} bytes={bytes:p} len={len} out={out:p}"
+        ));
+    }
     let input = if bytes.is_null() || len == 0 {
         Vec::new()
     } else {
@@ -253,7 +317,18 @@ unsafe extern "C" fn moth_dispatch(
     let orig: DispatchFn = core::mem::transmute(ORIG_DISPATCH.load(Ordering::SeqCst));
     match super::process(Direction::HostToGuest, input) {
         // Forward (possibly rewritten) bytes to the real guest dispatch.
-        Some(outb) => orig(data, outb.as_ptr(), outb.len(), out),
+        Some(outb) => {
+            if n < 3 {
+                trace(&format!(
+                    "moth_dispatch#{n} calling orig len={}",
+                    outb.len()
+                ));
+            }
+            orig(data, outb.as_ptr(), outb.len(), out);
+            if n < 3 {
+                trace(&format!("moth_dispatch#{n} orig returned"));
+            }
+        }
         // Dropped: do not deliver the frame to the guest.
         None => {}
     }
@@ -261,6 +336,12 @@ unsafe extern "C" fn moth_dispatch(
 
 /// Trampoline installed in the host-callbacks `call` slot (guest → host).
 unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) -> Answer {
+    let n = CALL_HITS.fetch_add(1, Ordering::SeqCst);
+    if n < 3 {
+        trace(&format!(
+            "moth_call#{n} enter data={data:p} bytes={bytes:p} len={len}"
+        ));
+    }
     let input = if bytes.is_null() || len == 0 {
         Vec::new()
     } else {
@@ -268,7 +349,16 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
     };
     let orig: CallFn = core::mem::transmute(ORIG_CALL.load(Ordering::SeqCst));
     match super::process(Direction::GuestToHost, input) {
-        Some(outb) => orig(data, outb.as_ptr(), outb.len()),
+        Some(outb) => {
+            if n < 3 {
+                trace(&format!("moth_call#{n} calling orig len={}", outb.len()));
+            }
+            let a = orig(data, outb.as_ptr(), outb.len());
+            if n < 3 {
+                trace(&format!("moth_call#{n} orig returned len={}", a.len));
+            }
+            a
+        }
         // Dropped: return an empty answer. TODO(M2): confirm the host tolerates
         // a zero answer here, or synthesise a valid empty response.
         None => Answer {
@@ -286,11 +376,36 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
 /// Writes raw function pointers into live vtable slots; the slot addresses and
 /// ABIs must be correct for the running build (see [`locate_slots`]).
 pub unsafe fn install() -> Result<(), &'static str> {
+    trace("install: begin");
     let slots = locate_slots()?;
+    trace(&format!(
+        "install: slots dispatch={:p} call={:p}",
+        slots.dispatch_slot, slots.call_slot
+    ));
+
+    // Dispatch slot: make the __DATA_CONST page writable, then swap.
+    let kr = unprotect(slots.dispatch_slot as usize, 8);
+    trace(&format!("install: unprotect dispatch kr={kr}"));
+    if kr != 0 {
+        return Err("vm_protect failed on dispatch slot (__DATA_CONST)");
+    }
     ORIG_DISPATCH.store(*slots.dispatch_slot, Ordering::SeqCst);
+    trace("install: saved orig dispatch");
     *slots.dispatch_slot = moth_dispatch as *const () as usize;
+    trace("install: wrote dispatch slot");
+
+    // Call slot: same dance.
+    let kr = unprotect(slots.call_slot as usize, 8);
+    trace(&format!("install: unprotect call kr={kr}"));
+    if kr != 0 {
+        // Roll the dispatch swap back so the guest is left untouched.
+        *slots.dispatch_slot = ORIG_DISPATCH.load(Ordering::SeqCst);
+        return Err("vm_protect failed on call slot (__DATA_CONST)");
+    }
     ORIG_CALL.store(*slots.call_slot, Ordering::SeqCst);
+    trace("install: saved orig call");
     *slots.call_slot = moth_call as *const () as usize;
+    trace("install: wrote call slot — swap complete");
 
     super::install_sink(Box::new(super::FrameLogger::default()));
     log::info!("moth-bridge: slots swapped, frame logger installed");

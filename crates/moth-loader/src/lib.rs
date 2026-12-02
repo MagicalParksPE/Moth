@@ -421,7 +421,7 @@ mod recon {
             let log2 = log.clone();
             std::thread::spawn(move || loop {
                 let _ = std::fs::write(&path, log2.snapshot().join("\n"));
-                std::thread::sleep(std::time::Duration::from_millis(1000));
+                std::thread::sleep(std::time::Duration::from_millis(250));
             });
             log.push("files: mirroring log to Documents/moth.log".to_string());
         }
@@ -539,21 +539,38 @@ mod recon {
     /// pushed to the viewer log, including the error path (originals untouched).
     #[allow(unused_variables)]
     fn bringup_bridge(log: &RingLog) {
+        // Synchronous flush of the whole log to disk. The 250 ms mirror can
+        // miss lines emitted in the instant before a fault; calling this after
+        // each bridge-phase push guarantees the line is on disk first.
+        let flush = || {
+            if let Ok(home) = std::env::var("HOME") {
+                let _ = std::fs::write(
+                    format!("{home}/Documents/moth.log"),
+                    log.snapshot().join("\n"),
+                );
+            }
+        };
+
         #[cfg(feature = "locate")]
         {
             log.push("locate: resolving bridge slots…".to_string());
             for line in unsafe { moth_bridge::ios::locate_report() }.lines() {
                 log.push(line.to_string());
             }
+            flush();
         }
 
         #[cfg(feature = "bridge")]
         {
+            // Push + flush *before* install so this line survives even if the
+            // slot write faults (step-by-step detail lands in moth-bridge.txt).
             log.push("bridge: installing vtable swap (install)…");
+            flush();
             match unsafe { moth_bridge::ios::install() } {
                 Ok(()) => log.push("bridge: slots swapped — frames below are live"),
                 Err(e) => log.push(format!("bridge: install failed, originals intact: {e}")),
             }
+            flush();
         }
     }
 
