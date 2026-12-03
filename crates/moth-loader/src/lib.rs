@@ -53,6 +53,10 @@ pub fn boot() {
     // live view traffic before Moth emits its own UI.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::BatchRoundtrip::new(log.clone())));
+    // M5 milestone: first Moth-drawn change — recolor background-color props to
+    // the Moth tint through the UI-op encoder. Visible and reversible.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::TintSink::new(log.clone())));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",
