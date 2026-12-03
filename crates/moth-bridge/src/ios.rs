@@ -38,16 +38,39 @@ pub struct DispatchRet {
 /// Confirmed against 358.0 on-device (see [`Answer`]).
 type CallFn = unsafe extern "C" fn(data: *mut c_void, bytes: *const u8, len: usize) -> Answer;
 
-/// Host-call answer, 24-byte struct returned via x8 (confirmed on 358.0 by
-/// dumping the raw sret words on-device): word0 is a flag/capacity sentinel
-/// (observed `0xffff_ffff_ffff_ffff`), word1 the byte length, word2 the data
-/// pointer. We never own or free this; it is the host's buffer, carried
-/// through unchanged.
+/// Host-call answer: a 24-byte, niche-tagged union returned via x8, confirmed on
+/// 358.0 by dumping the raw words across many calls:
+///
+/// * `word0 == usize::MAX` → **Borrowed** `{ len: word1, ptr: word2 }` — a slice
+///   into a shared response arena; nothing for the guest to free.
+/// * otherwise → **Owned** `{ len: word0, ptr: word1, cap: word2 }` — a freshly
+///   allocated buffer (every sample had `len == cap`).
+///
+/// The trampoline forwards whatever the host returned **verbatim**, so it never
+/// interprets which variant this is. The only time Moth constructs one is to
+/// answer a *dropped* call — see [`Answer::empty`].
 #[repr(C)]
 pub struct Answer {
-    pub flag: usize,
-    pub len: usize,
-    pub ptr: *mut u8,
+    w0: usize,
+    w1: usize,
+    w2: usize,
+}
+
+/// A valid, readable zero-length buffer for a synthesised empty answer.
+static EMPTY_RESPONSE: u8 = 0;
+
+impl Answer {
+    /// An empty response for a dropped guest→host call, in the common Borrowed
+    /// shape: `word0 == usize::MAX`, zero length, and a valid (non-null,
+    /// readable) zero-length pointer — the guest reads 0 bytes and has nothing
+    /// to free. To be verified on-device the first time a drop sink runs.
+    fn empty() -> Self {
+        Self {
+            w0: usize::MAX,
+            w1: 0,
+            w2: (&EMPTY_RESPONSE as *const u8) as usize,
+        }
+    }
 }
 
 static ORIG_DISPATCH: AtomicUsize = AtomicUsize::new(0);
@@ -353,14 +376,9 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
             let (p, l) = forward_ptr(bytes, len, &outb);
             orig(data, p, l)
         }
-        // Dropping a guest→host call needs a synthesised answer the host
-        // tolerates, which is unverified; no drop-sinks run yet, so this path is
-        // inert. Revisit before shipping a sink that drops on this direction.
-        None => Answer {
-            flag: usize::MAX,
-            len: 0,
-            ptr: core::ptr::null_mut(),
-        },
+        // Dropped: synthesise an empty Borrowed answer. No drop-sinks run yet,
+        // so this path is inert until the first drop sink ships.
+        None => Answer::empty(),
     }
 }
 
