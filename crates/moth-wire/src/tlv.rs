@@ -28,6 +28,7 @@
 //! guessing a size and desyncing. A non-UTF-8 string is likewise treated as
 //! undecodable, so whatever decodes can always be re-encoded exactly.
 
+const TYPE_NULL: u8 = 0x00;
 const TYPE_TRUE: u8 = 0x01;
 const TYPE_FALSE: u8 = 0x02;
 const TYPE_INT_U32: u8 = 0x03;
@@ -47,6 +48,7 @@ const TYPE_OBJECT: u8 = 0x08;
 /// together and re-encoding is byte-exact.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tlv {
+    Null,
     True,
     False,
     U32(u32),
@@ -109,6 +111,7 @@ impl Object {
 
 fn fmt_tlv(v: &Tlv, out: &mut String) {
     match v {
+        Tlv::Null => out.push_str("null"),
         Tlv::True => out.push_str("true"),
         Tlv::False => out.push_str("false"),
         Tlv::U32(n) => out.push_str(&n.to_string()),
@@ -154,6 +157,7 @@ fn rd_u32(p: &[u8], o: usize) -> u32 {
 /// preserves the byte-exact re-encode guarantee).
 fn decode_value(p: &[u8], pos: usize, ty: u8) -> Option<(Tlv, usize)> {
     match ty {
+        TYPE_NULL => Some((Tlv::Null, pos)),
         TYPE_TRUE => Some((Tlv::True, pos)),
         TYPE_FALSE => Some((Tlv::False, pos)),
         TYPE_INT_U32 => {
@@ -234,6 +238,24 @@ fn decode_value(p: &[u8], pos: usize, ty: u8) -> Option<(Tlv, usize)> {
     }
 }
 
+/// Decode one bare typed value whose type tag is at `buf[pos]` — the shape used
+/// for array elements and for UI-op node properties (see `moth-ui`). Returns the
+/// value and the position just past it, or `None` on an unknown tag / short
+/// buffer. The `0x08` object and `0x07` array forms parse recursively.
+#[must_use]
+pub fn decode_value_at(buf: &[u8], pos: usize) -> Option<(Tlv, usize)> {
+    if pos >= buf.len() {
+        return None;
+    }
+    decode_value(buf, pos + 1, buf[pos])
+}
+
+/// Encode one bare typed value (its tag byte followed by its value) to `out` —
+/// the inverse of [`decode_value_at`].
+pub fn encode_value_into(v: &Tlv, out: &mut Vec<u8>) {
+    encode_value(v, out);
+}
+
 /// Decode a host-call payload as a typed object. `None` if it is not an object
 /// (does not start with the object tag + a u32 count); `Some` with
 /// `truncated = true` if it is an object but hits an unknown tag or short
@@ -282,6 +304,7 @@ pub fn decode_object(payload: &[u8]) -> Option<Object> {
 /// Encode one typed value (its tag byte followed by its value) to `out`.
 fn encode_value(v: &Tlv, out: &mut Vec<u8>) {
     match v {
+        Tlv::Null => out.push(TYPE_NULL),
         Tlv::True => out.push(TYPE_TRUE),
         Tlv::False => out.push(TYPE_FALSE),
         Tlv::U32(n) => {

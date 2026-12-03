@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use moth_wire::{Direction, Frame};
+use moth_wire::{Direction, Frame, FrameKind};
 
 /// What a sink decides for a frame.
 pub enum Action {
@@ -548,6 +548,52 @@ impl Sink for DropMatch {
     }
 }
 
+/// Capture tap for UI-op batch frames (the `00 00 00 00`-marked view-tree
+/// frames, [`FrameKind::UiOpBatch`]). Logs the full payload hex (up to
+/// `max_bytes`) of the first `budget` batches, so the UI-op vocabulary can be
+/// reverse-engineered from complete bytes (`moth-ui`'s batch decoder). Raw
+/// capture only — no decode dependency, observe-only.
+pub struct BatchTap {
+    log: RingLog,
+    max_bytes: usize,
+    budget: usize,
+}
+
+impl BatchTap {
+    #[must_use]
+    pub fn new(log: RingLog, max_bytes: usize, budget: usize) -> Self {
+        Self {
+            log,
+            max_bytes,
+            budget,
+        }
+    }
+}
+
+impl Sink for BatchTap {
+    fn name(&self) -> &str {
+        "batch-tap"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.budget > 0 && frame.kind() == FrameKind::UiOpBatch {
+            self.budget -= 1;
+            let n = frame.bytes.len().min(self.max_bytes);
+            let hex: String = frame.bytes[..n]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.log.push(format!(
+                "batch len={} [{hex}{}]",
+                frame.bytes.len(),
+                if frame.bytes.len() > n { " …" } else { "" },
+            ));
+        }
+        Action::Pass
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -783,6 +829,24 @@ mod tests {
             "other calls pass"
         );
         assert!(log.snapshot().iter().any(|l| l.contains("DROP op=0x2b")));
+    }
+
+    #[test]
+    fn batch_tap_captures_uiop_within_budget() {
+        let batch = Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![0, 0, 0, 0, 0x01, 0x09, 0x01, 0, 0, 0, 0x2a, 0, 0, 0],
+        };
+        let log = RingLog::new(8);
+        let mut c = SinkChain::new();
+        c.install(Box::new(BatchTap::new(log.clone(), 64, 1)));
+        c.run(batch.clone()).unwrap();
+        c.run(batch).unwrap(); // over budget, ignored
+                               // A host-call frame is not a batch, so it is never captured.
+        c.run(account_frame()).unwrap();
+        let lines = log.snapshot();
+        assert_eq!(lines.len(), 1, "one batch within budget: {lines:?}");
+        assert!(lines[0].starts_with("batch len=14"), "{}", lines[0]);
     }
 
     #[test]
