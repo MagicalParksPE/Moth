@@ -10,7 +10,11 @@
 //! array  : 0x07  count:u32   element * count
 //! element:          type:u8  value          (bare — no key)
 //! value by type:
-//!   0x03 -> u32 (little-endian integer)
+//!   0x01 -> true    (no value bytes)
+//!   0x02 -> false   (no value bytes; exact semantics unconfirmed)
+//!   0x03 -> u32     (little-endian integer)
+//!   0x04 -> i64     (8-byte little-endian integer)
+//!   0x05 -> f64     (8-byte IEEE-754 double)
 //!   0x06 -> len:u32  bytes (UTF-8 string)
 //!   0x07 -> array  (count:u32 then bare typed elements)
 //!   0x08 -> object (count:u32 then keyed fields)
@@ -22,13 +26,25 @@
 
 use crate::Value;
 
-const TYPE_INT_U32: u8 = 0x03;
-const TYPE_STRING: u8 = 0x06;
-const TYPE_ARRAY: u8 = 0x07;
-const TYPE_OBJECT: u8 = 0x08;
+// Confirmed type tags (decoded from live 358.0 frames).
+const TYPE_TRUE: u8 = 0x01; // zero-length singleton; see note on 0x01/0x02
+const TYPE_FALSE: u8 = 0x02; // zero-length singleton
+const TYPE_INT_U32: u8 = 0x03; // 4-byte little-endian integer
+const TYPE_INT_I64: u8 = 0x04; // 8-byte little-endian integer
+const TYPE_FLOAT_F64: u8 = 0x05; // 8-byte IEEE-754 double
+const TYPE_STRING: u8 = 0x06; // u32 length + UTF-8 bytes
+const TYPE_ARRAY: u8 = 0x07; // u32 count + bare typed elements
+const TYPE_OBJECT: u8 = 0x08; // u32 count + keyed fields
 
-/// A decoded host-call payload object: its top-level fields in wire order, and
-/// whether decoding stopped early at a not-yet-known type tag.
+// 0x01 and 0x02 are self-contained (no value bytes): they appear as the final
+// field of small frames with nothing after them. They are rendered as
+// `Bool(true)` / `Bool(false)`; the exact semantics (true/false vs a null
+// sentinel) are not yet confirmed, but the zero-length framing is, which is
+// what keeps the decoder in sync.
+
+/// A decoded host-call payload object: its top-level fields in wire order,
+/// whether decoding stopped early at a not-yet-known tag, and any bytes left
+/// after the declared fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     /// `(field key, value)` pairs, in wire order. Nested objects appear as
@@ -38,6 +54,10 @@ pub struct Object {
     /// True if decoding stopped before all fields because it reached an unknown
     /// type tag or ran off the end. Fields decoded before that point are valid.
     pub truncated: bool,
+    /// Bytes remaining after the declared field count was decoded. Normally 0;
+    /// a store-write frame, for example, carries a small header object followed
+    /// by a raw value blob, which shows up here rather than as fields.
+    pub trailing: usize,
 }
 
 impl Object {
@@ -67,6 +87,9 @@ impl Object {
             });
         }
         s.push('}');
+        if self.trailing > 0 {
+            s.push_str(&format!(" +{}b", self.trailing));
+        }
         s
     }
 }
@@ -74,6 +97,8 @@ impl Object {
 fn fmt_value(v: &Value, out: &mut String) {
     match v {
         Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Float(x) => out.push_str(&format!("{x}")),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Str(t) => out.push_str(&format!("{t:?}")),
         Value::List(items) => {
             out.push('[');
@@ -114,11 +139,30 @@ fn rd_u32(p: &[u8], o: usize) -> u32 {
 /// buffer (either of which forces the caller to report truncation).
 fn decode_value(p: &[u8], pos: usize, ty: u8) -> Option<(Value, usize)> {
     match ty {
+        // Self-contained singletons — no value bytes.
+        TYPE_TRUE => Some((Value::Bool(true), pos)),
+        TYPE_FALSE => Some((Value::Bool(false), pos)),
         TYPE_INT_U32 => {
             if pos + 4 > p.len() {
                 return None;
             }
             Some((Value::Int(i64::from(rd_u32(p, pos))), pos + 4))
+        }
+        TYPE_INT_I64 => {
+            if pos + 8 > p.len() {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&p[pos..pos + 8]);
+            Some((Value::Int(i64::from_le_bytes(b)), pos + 8))
+        }
+        TYPE_FLOAT_F64 => {
+            if pos + 8 > p.len() {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&p[pos..pos + 8]);
+            Some((Value::Float(f64::from_le_bytes(b)), pos + 8))
         }
         TYPE_STRING => {
             if pos + 4 > p.len() {
@@ -191,6 +235,7 @@ pub fn decode_object(payload: &[u8]) -> Option<Object> {
             return Some(Object {
                 fields,
                 truncated: true,
+                trailing: 0,
             });
         }
         let key = rd_u16(payload, pos);
@@ -205,6 +250,7 @@ pub fn decode_object(payload: &[u8]) -> Option<Object> {
                 return Some(Object {
                     fields,
                     truncated: true,
+                    trailing: 0,
                 })
             }
         }
@@ -213,6 +259,7 @@ pub fn decode_object(payload: &[u8]) -> Option<Object> {
     Some(Object {
         fields,
         truncated: false,
+        trailing: payload.len() - pos,
     })
 }
 
@@ -272,11 +319,45 @@ mod tests {
     }
 
     #[test]
+    fn decodes_i64_f64_and_bools() {
+        // key=417 i64; key=438 f64; key=439 true; key=440 false.
+        let i = 0x0000_0001_ffff_fffei64;
+        let x = 1.5f64;
+        let mut payload = vec![0x08, 0x04, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(&[0xa1, 0x01, 0x04]); // key 417, i64
+        payload.extend_from_slice(&i.to_le_bytes());
+        payload.extend_from_slice(&[0xb6, 0x01, 0x05]); // key 438, f64
+        payload.extend_from_slice(&x.to_le_bytes());
+        payload.extend_from_slice(&[0xb7, 0x01, 0x01]); // key 439, true
+        payload.extend_from_slice(&[0xb8, 0x01, 0x02]); // key 440, false
+        let obj = decode_object(&payload).expect("object");
+        assert!(!obj.truncated && obj.trailing == 0, "{}", obj.summary());
+        assert_eq!(obj.get(417), Some(&Value::Int(i)));
+        assert_eq!(obj.get(438), Some(&Value::Float(1.5)));
+        assert_eq!(obj.get(439), Some(&Value::Bool(true)));
+        assert_eq!(obj.get(440), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn reports_trailing_blob_after_header() {
+        // A store-write shape: a 1-field header object, then a raw blob.
+        let payload = [
+            0x08, 0x01, 0x00, 0x00, 0x00, 0x95, 0x01, 0x06, 0x03, 0x00, 0x00, 0x00, b'k', b'e',
+            b'y', // header object: {405="key"}
+            0x7b, 0x22, 0x76, 0x7d, // trailing blob: {"v}
+        ];
+        let obj = decode_object(&payload).expect("object");
+        assert!(!obj.truncated);
+        assert_eq!(obj.fields.len(), 1);
+        assert_eq!(obj.trailing, 4, "the raw blob is reported as trailing");
+    }
+
+    #[test]
     fn stops_at_unknown_tag_but_keeps_prior_fields() {
-        // one good int field, then an unproven type tag 0x05.
+        // one good int field, then a still-unproven type tag 0x7f.
         let payload = [
             0x08, 0x02, 0x00, 0x00, 0x00, 0xa1, 0x01, 0x03, 0x0d, 0x00, 0x00, 0x00, 0x14, 0x03,
-            0x05, 0x02, 0x00, 0x00, 0x00,
+            0x7f, 0x02, 0x00, 0x00, 0x00,
         ];
         let obj = decode_object(&payload).expect("object");
         assert!(obj.truncated, "must flag the unknown tag");

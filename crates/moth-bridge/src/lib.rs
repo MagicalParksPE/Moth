@@ -373,8 +373,11 @@ impl Sink for RawTap {
         let decoded = moth_wire::tlv::decode_object(p);
         let capture = match self.opcode {
             Some(op) => h.opcode == Some(op),
-            // Gap-capture mode: only frames we could not fully decode.
-            None => decoded.as_ref().is_some_and(|o| o.truncated),
+            // Gap-capture mode: frames we could not fully decode, or that carry
+            // an undecoded trailing blob after their fields.
+            None => decoded
+                .as_ref()
+                .is_some_and(|o| o.truncated || o.trailing > 0),
         };
         if capture {
             let n = p.len().min(self.max);
@@ -385,7 +388,7 @@ impl Sink for RawTap {
                 .join(" ");
             let state = decoded.map_or_else(
                 || "none".to_string(),
-                |o| format!("{}f t={}", o.fields.len(), o.truncated),
+                |o| format!("{}f t={} +{}b", o.fields.len(), o.truncated, o.trailing),
             );
             let op = h
                 .opcode
