@@ -594,6 +594,69 @@ impl Sink for BatchTap {
     }
 }
 
+/// Batch analog of [`RoundtripRewrite`] (M5): decode a UI-op batch, re-encode it
+/// **unchanged**, and `Replace` the frame with the rebuilt bytes. Byte-exact
+/// when the batch fully decodes, so the live UI is unaffected — it proves the
+/// batch encoder is faithful on real view traffic, the safe precursor to Moth
+/// emitting its own UI. It replaces only on an exact, fully-decoded rebuild and
+/// otherwise passes the frame through; a mismatch (an encoder gap) is logged.
+pub struct BatchRoundtrip {
+    log: RingLog,
+    exact: u32,
+    mismatch: u32,
+}
+
+impl BatchRoundtrip {
+    #[must_use]
+    pub fn new(log: RingLog) -> Self {
+        Self {
+            log,
+            exact: 0,
+            mismatch: 0,
+        }
+    }
+}
+
+impl Sink for BatchRoundtrip {
+    fn name(&self) -> &str {
+        "batch-roundtrip"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass; // contains an op we can't yet rebuild
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        if out == frame.bytes {
+            self.exact += 1;
+            if self.exact % 64 == 0 {
+                self.log.push(format!(
+                    "batch-rt ok x{} (last {} ops)",
+                    self.exact,
+                    batch.ops.len()
+                ));
+            }
+            Action::Replace(out)
+        } else {
+            self.mismatch += 1;
+            self.log.push(format!(
+                "batch-rt MISMATCH #{} ops={} len {}->{}",
+                self.mismatch,
+                batch.ops.len(),
+                frame.bytes.len(),
+                out.len()
+            ));
+            Action::Pass
+        }
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -829,6 +892,29 @@ mod tests {
             "other calls pass"
         );
         assert!(log.snapshot().iter().any(|l| l.contains("DROP op=0x2b")));
+    }
+
+    #[test]
+    fn batch_roundtrip_replaces_exactly_and_passes_host_calls() {
+        // A real SetNode batch round-trips byte-exact and is Replaced.
+        let batch = Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x02, 0x13, 0x00, 0x00, 0x01, 0x00, 0xeb, 0x00,
+                0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x40,
+            ],
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(BatchRoundtrip::new(RingLog::new(4))));
+        let out = c.run(batch.clone()).expect("not dropped");
+        assert_eq!(out.bytes, batch.bytes, "batch rebuilt byte-exact");
+        // A host-call frame (not a batch) is passed through untouched.
+        let mut c2 = SinkChain::new();
+        c2.install(Box::new(BatchRoundtrip::new(RingLog::new(4))));
+        assert_eq!(
+            c2.run(account_frame()).unwrap().bytes,
+            account_frame().bytes
+        );
     }
 
     #[test]

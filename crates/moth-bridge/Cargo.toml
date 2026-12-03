@@ -15,6 +15,7 @@ ios-bridge = ["dep:moth-locate", "dep:moth-sigscan"]
 
 [dependencies]
 moth-wire.workspace = true
+moth-ui.workspace = true
 log.workspace = true
 moth-locate = { workspace = true, optional = true }
 moth-sigscan = { workspace = true, optional = true }
