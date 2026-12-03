@@ -39,6 +39,10 @@ pub enum Op {
     SetNode { node: u32, props: Vec<(u16, Tlv)> },
     /// `0x04` — a list of node ids (observed as child attachment / ordering).
     NodeList(Vec<u32>),
+    /// `0x07` — set a node's properties carried as a single typed object (vs
+    /// `SetNode`, which lists them inline). The value is normally a
+    /// [`Tlv::Object`].
+    SetNodeObject { node: u32, value: Tlv },
     /// `0x09` — a positional list of 32-bit words (ints or floats, untagged on
     /// the wire; kept as raw `u32` for the caller to interpret).
     Numeric(Vec<u32>),
@@ -141,6 +145,19 @@ pub fn decode_batch(bytes: &[u8]) -> Option<Batch> {
                 pos += count * 4;
                 ops.push(Op::NodeList(ids));
             }
+            0x07 => {
+                // node:u32, then one typed value (normally an object of props).
+                if pos + 4 > bytes.len() {
+                    return Some(trunc(version, ops));
+                }
+                let node = rd_u32(bytes, pos);
+                pos += 4;
+                let Some((value, next)) = tlv::decode_value_at(bytes, pos) else {
+                    return Some(trunc(version, ops));
+                };
+                pos = next;
+                ops.push(Op::SetNodeObject { node, value });
+            }
             0x09 => {
                 if pos + 4 > bytes.len() {
                     return Some(trunc(version, ops));
@@ -190,6 +207,75 @@ fn trunc(version: u8, ops: Vec<Op>) -> Batch {
         version,
         ops,
         truncated: true,
+    }
+}
+
+/// Encode a batch (marker, version, then the ops) back to wire bytes — the
+/// inverse of [`decode_batch`]. For any batch that decoded fully this reproduces
+/// the original bytes exactly, and it is how Moth emits its own UI (create
+/// nodes, set props, attach children) to draw natively without JS injection.
+#[must_use]
+pub fn encode_batch(batch: &Batch) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&BATCH_MARKER);
+    out.push(batch.version);
+    for op in &batch.ops {
+        encode_op(op, &mut out);
+    }
+    out
+}
+
+/// Encode the ops with the default batch version (`1`).
+#[must_use]
+pub fn encode_ops(ops: &[Op]) -> Vec<u8> {
+    encode_batch(&Batch {
+        version: 1,
+        ops: ops.to_vec(),
+        truncated: false,
+    })
+}
+
+fn encode_op(op: &Op, out: &mut Vec<u8>) {
+    match op {
+        Op::CreateNode { node, kind, props } => {
+            out.push(0x01);
+            out.extend_from_slice(&node.to_le_bytes());
+            out.extend_from_slice(&(kind.len() as u16).to_le_bytes());
+            out.extend_from_slice(kind.as_bytes());
+            write_props(props, out);
+        }
+        Op::SetNode { node, props } => {
+            out.push(0x02);
+            out.extend_from_slice(&node.to_le_bytes());
+            write_props(props, out);
+        }
+        Op::NodeList(ids) => {
+            out.push(0x04);
+            out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        Op::SetNodeObject { node, value } => {
+            out.push(0x07);
+            out.extend_from_slice(&node.to_le_bytes());
+            tlv::encode_value_into(value, out);
+        }
+        Op::Numeric(words) => {
+            out.push(0x09);
+            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn write_props(props: &[(u16, Tlv)], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(props.len() as u16).to_le_bytes());
+    for (key, val) in props {
+        out.extend_from_slice(&key.to_le_bytes());
+        tlv::encode_value_into(val, out);
     }
 }
 
@@ -323,5 +409,81 @@ mod tests {
     fn non_batch_is_none() {
         assert!(decode_batch(&[0x01, 0x00, 0x00, 0x00, 0x01]).is_none());
         assert!(decode_batch(&[0, 0, 0]).is_none());
+    }
+
+    fn roundtrip(bytes: &[u8]) {
+        let batch = decode_batch(bytes).expect("decodes");
+        assert!(!batch.truncated, "fully decodes: {batch:?}");
+        assert_eq!(encode_batch(&batch), bytes, "byte-exact re-encode");
+    }
+
+    #[test]
+    fn roundtrip_real_batches_byte_exact() {
+        // SetNode f64
+        roundtrip(&[
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x02, 0x13, 0x00, 0x00, 0x01, 0x00, 0xeb, 0x00,
+            0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x40,
+        ]);
+        // Two SetNode with null/false singletons
+        roundtrip(&[
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0xac, 0x02, 0x00, 0x00, 0x01, 0x00, 0x05, 0x00,
+            0x02, 0x02, 0xae, 0x02, 0x00, 0x00, 0x01, 0x00, 0xa1, 0x01, 0x00,
+        ]);
+        // SetNode with a nested-object prop
+        roundtrip(&[
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x00, 0x7b, 0x01,
+            0x08, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x75, 0x40,
+        ]);
+        // Numeric op
+        roundtrip(&[
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x09, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00,
+            0x5a, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00,
+        ]);
+    }
+
+    #[test]
+    fn decodes_and_roundtrips_setnodeobject() {
+        // Real op 0x07 (len=51): node 0x1051, object of 5 props.
+        let b = [
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x51, 0x10, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00,
+            0x00, 0xfc, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x06, 0x05, 0x00, 0x00,
+            0x00, 0x73, 0x74, 0x61, 0x72, 0x74, 0x3d, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x4e, 0x02, 0x02, 0x31, 0x03, 0x02,
+        ];
+        let batch = decode_batch(&b).expect("batch");
+        assert!(!batch.truncated, "{batch:?}");
+        let Op::SetNodeObject { node, value } = &batch.ops[0] else {
+            panic!("expected SetNodeObject: {:?}", batch.ops);
+        };
+        assert_eq!(*node, 0x1051);
+        assert_eq!(
+            value,
+            &Tlv::Object(vec![
+                (252, Tlv::U32(0)),
+                (63, Tlv::Str("start".into())),
+                (317, Tlv::F64(0.0)),
+                (590, Tlv::False),
+                (817, Tlv::False),
+            ])
+        );
+        assert_eq!(encode_batch(&batch), b, "byte-exact re-encode");
+    }
+
+    #[test]
+    fn encode_ops_builds_a_createnode_batch() {
+        // Build a batch by hand and confirm it decodes back to the same ops.
+        let ops = vec![
+            Op::CreateNode {
+                node: 0x5000,
+                kind: "text".into(),
+                props: vec![(90, Tlv::I64(0xff00_00ff))],
+            },
+            Op::NodeList(vec![0x5000]),
+        ];
+        let bytes = encode_ops(&ops);
+        let back = decode_batch(&bytes).expect("decodes");
+        assert!(!back.truncated);
+        assert_eq!(back.ops, ops);
     }
 }

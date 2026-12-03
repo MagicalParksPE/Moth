@@ -594,6 +594,150 @@ impl Sink for BatchTap {
     }
 }
 
+/// Batch analog of [`RoundtripRewrite`] (M5): decode a UI-op batch, re-encode it
+/// **unchanged**, and `Replace` the frame with the rebuilt bytes. Byte-exact
+/// when the batch fully decodes, so the live UI is unaffected — it proves the
+/// batch encoder is faithful on real view traffic, the safe precursor to Moth
+/// emitting its own UI. It replaces only on an exact, fully-decoded rebuild and
+/// otherwise passes the frame through; a mismatch (an encoder gap) is logged.
+pub struct BatchRoundtrip {
+    log: RingLog,
+    exact: u32,
+    mismatch: u32,
+}
+
+impl BatchRoundtrip {
+    #[must_use]
+    pub fn new(log: RingLog) -> Self {
+        Self {
+            log,
+            exact: 0,
+            mismatch: 0,
+        }
+    }
+}
+
+impl Sink for BatchRoundtrip {
+    fn name(&self) -> &str {
+        "batch-roundtrip"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass; // contains an op we can't yet rebuild
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        if out == frame.bytes {
+            self.exact += 1;
+            if self.exact == 1 || self.exact % 16 == 0 {
+                self.log.push(format!(
+                    "batch-rt ok x{} (last {} ops)",
+                    self.exact,
+                    batch.ops.len()
+                ));
+            }
+            Action::Replace(out)
+        } else {
+            self.mismatch += 1;
+            self.log.push(format!(
+                "batch-rt MISMATCH #{} ops={} len {}->{}",
+                self.mismatch,
+                batch.ops.len(),
+                frame.bytes.len(),
+                out.len()
+            ));
+            Action::Pass
+        }
+    }
+}
+
+/// Node property key observed to carry a background color (`i64`, packed ARGB).
+const PROP_BG_COLOR: u16 = 90;
+
+/// Moth tint, ARGB `0xff8a2be2` (blueviolet).
+const MOTH_TINT: i64 = 0xff8a_2be2;
+
+/// Is `v` an ARGB color value (opaque alpha, no high bits) rather than some
+/// other `i64`? Guards the recolor so only real colors are touched.
+fn looks_like_color(v: i64) -> bool {
+    let u = v as u64;
+    (u >> 32) == 0 && ((u >> 24) & 0xff) == 0xff
+}
+
+fn recolor_props(props: &mut [(u16, moth_wire::tlv::Tlv)], changed: &mut u32) {
+    for (key, val) in props.iter_mut() {
+        if *key == PROP_BG_COLOR {
+            if let moth_wire::tlv::Tlv::I64(c) = val {
+                if looks_like_color(*c) {
+                    *val = moth_wire::tlv::Tlv::I64(MOTH_TINT);
+                    *changed += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The first Moth-drawn change (M5): recolor background-color props to the Moth
+/// tint through the UI-op encoder. Decodes each UI-op batch, rewrites matching
+/// `i64` colors (key 90) to [`MOTH_TINT`], re-encodes and `Replace`s. Only a
+/// fixed-size color value changes, so the batch stays structurally valid; the
+/// effect is a visible, reversible tint — proof Moth draws via the view path.
+pub struct TintSink {
+    log: RingLog,
+    total: u32,
+}
+
+impl TintSink {
+    #[must_use]
+    pub fn new(log: RingLog) -> Self {
+        Self { log, total: 0 }
+    }
+}
+
+impl Sink for TintSink {
+    fn name(&self) -> &str {
+        "tint"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(mut batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass; // don't rewrite a batch we can't fully rebuild
+        }
+        let mut changed = 0u32;
+        for op in &mut batch.ops {
+            match op {
+                moth_ui::batch::Op::CreateNode { props, .. }
+                | moth_ui::batch::Op::SetNode { props, .. } => recolor_props(props, &mut changed),
+                moth_ui::batch::Op::SetNodeObject {
+                    value: moth_wire::tlv::Tlv::Object(fields),
+                    ..
+                } => recolor_props(fields, &mut changed),
+                _ => {}
+            }
+        }
+        if changed == 0 {
+            return Action::Pass;
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        self.total += changed;
+        self.log
+            .push(format!("tint: recolored {changed} (total {})", self.total));
+        Action::Replace(out)
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -829,6 +973,80 @@ mod tests {
             "other calls pass"
         );
         assert!(log.snapshot().iter().any(|l| l.contains("DROP op=0x2b")));
+    }
+
+    #[test]
+    fn tint_recolors_bg_color_prop() {
+        // SetNode with key-90 color 0xff0a0a0c (dark) → recolored to MOTH_TINT.
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: {
+                let ops = vec![moth_ui::batch::Op::SetNode {
+                    node: 7,
+                    props: vec![(PROP_BG_COLOR, moth_wire::tlv::Tlv::I64(0xff0a_0a0c))],
+                }];
+                moth_ui::batch::encode_ops(&ops)
+            },
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(TintSink::new(RingLog::new(4))));
+        let out = c.run(frame.clone()).expect("not dropped");
+        assert_ne!(out.bytes, frame.bytes, "color changed");
+        let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
+            panic!();
+        };
+        assert_eq!(props[0].1, moth_wire::tlv::Tlv::I64(MOTH_TINT));
+    }
+
+    #[test]
+    fn tint_ignores_non_color_i64_and_host_calls() {
+        // key 90 but a non-color i64 (high bits set) is left alone.
+        let ops = vec![moth_ui::batch::Op::SetNode {
+            node: 7,
+            props: vec![(PROP_BG_COLOR, moth_wire::tlv::Tlv::I64(0x1_0000_0000))],
+        }];
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&ops),
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(TintSink::new(RingLog::new(4))));
+        assert_eq!(
+            c.run(frame.clone()).unwrap().bytes,
+            frame.bytes,
+            "unchanged"
+        );
+        // A host-call frame is passed through untouched.
+        let mut c2 = SinkChain::new();
+        c2.install(Box::new(TintSink::new(RingLog::new(4))));
+        assert_eq!(
+            c2.run(account_frame()).unwrap().bytes,
+            account_frame().bytes
+        );
+    }
+
+    #[test]
+    fn batch_roundtrip_replaces_exactly_and_passes_host_calls() {
+        // A real SetNode batch round-trips byte-exact and is Replaced.
+        let batch = Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x02, 0x13, 0x00, 0x00, 0x01, 0x00, 0xeb, 0x00,
+                0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x40,
+            ],
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(BatchRoundtrip::new(RingLog::new(4))));
+        let out = c.run(batch.clone()).expect("not dropped");
+        assert_eq!(out.bytes, batch.bytes, "batch rebuilt byte-exact");
+        // A host-call frame (not a batch) is passed through untouched.
+        let mut c2 = SinkChain::new();
+        c2.install(Box::new(BatchRoundtrip::new(RingLog::new(4))));
+        assert_eq!(
+            c2.run(account_frame()).unwrap().bytes,
+            account_frame().bytes
+        );
     }
 
     #[test]

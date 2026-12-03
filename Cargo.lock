@@ -38,6 +38,7 @@ dependencies = [
  "log",
  "moth-locate",
  "moth-sigscan",
+ "moth-ui",
  "moth-wire",
 ]
 
