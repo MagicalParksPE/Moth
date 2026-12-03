@@ -403,6 +403,80 @@ impl Sink for RawTap {
     }
 }
 
+/// First *action* sink (M4, step 1): for one `opcode`, decode the payload
+/// object, re-encode it **unchanged**, splice back any trailing blob, and
+/// `Replace` the frame with the rebuilt bytes. Because the encoder is
+/// byte-exact, the rebuilt frame equals the original — this changes nothing,
+/// but it proves the decode → encode → `Replace` path end-to-end on the live
+/// bridge, the safe precursor to a sink that actually edits a field. If the
+/// payload does not fully decode, or the rebuild is not byte-identical (an
+/// encoder bug), it logs and passes the frame through untouched — it never
+/// emits bytes it is not certain reproduce the original.
+pub struct RoundtripRewrite {
+    log: RingLog,
+    opcode: u16,
+}
+
+impl RoundtripRewrite {
+    #[must_use]
+    pub fn new(log: RingLog, opcode: u16) -> Self {
+        Self { log, opcode }
+    }
+
+    /// Rebuild the full frame by re-encoding its payload object. Returns the
+    /// rebuilt bytes, or `None` if the frame should be passed through untouched
+    /// (wrong opcode, no header, or a payload we can't fully round-trip).
+    #[must_use]
+    pub fn rebuild(&self, frame: &Frame) -> Option<Vec<u8>> {
+        let h = frame.header()?;
+        if h.opcode != Some(self.opcode) {
+            return None;
+        }
+        let payload = frame.payload();
+        let obj = moth_wire::tlv::decode_object(payload)?;
+        if obj.truncated {
+            return None; // only rewrite what we fully understand
+        }
+        let mut new_payload = moth_wire::tlv::encode_object(&obj.fields);
+        // Splice the trailing blob (bytes after the object) back unchanged.
+        if new_payload.len() <= payload.len() {
+            new_payload.extend_from_slice(&payload[new_payload.len()..]);
+        }
+        let mut out = frame.bytes[..h.header_len].to_vec();
+        out.extend_from_slice(&new_payload);
+        Some(out)
+    }
+}
+
+impl Sink for RoundtripRewrite {
+    fn name(&self) -> &str {
+        "roundtrip"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        let Some(out) = self.rebuild(frame) else {
+            return Action::Pass;
+        };
+        let exact = out == frame.bytes;
+        let seq = frame
+            .header()
+            .and_then(|h| h.seq)
+            .map_or_else(|| "-".to_string(), |s| format!("{s:#x}"));
+        self.log.push(format!(
+            "roundtrip op={:#04x} seq={seq} len={} exact={exact}",
+            self.opcode,
+            out.len()
+        ));
+        // Safety: in this behaviour-preserving mode, only replace when the
+        // rebuild is byte-identical; otherwise pass the original through.
+        if exact {
+            Action::Replace(out)
+        } else {
+            Action::Pass
+        }
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -565,6 +639,35 @@ mod tests {
         c3.install(Box::new(RawTap::truncated_only(log3.clone(), 512)));
         c3.run(account_frame()).unwrap();
         assert_eq!(log3.len(), 0, "gap-finder ignores fully-decoded frames");
+    }
+
+    #[test]
+    fn roundtrip_rebuilds_frame_byte_exact_and_replaces() {
+        // account_frame is op=0x34 with a fully-decoding object payload.
+        let rt = RoundtripRewrite::new(RingLog::new(2), 0x34);
+        let rebuilt = rt.rebuild(&account_frame()).expect("rebuilds");
+        assert_eq!(rebuilt, account_frame().bytes, "byte-exact rebuild");
+
+        let log = RingLog::new(4);
+        let mut c = SinkChain::new();
+        c.install(Box::new(RoundtripRewrite::new(log.clone(), 0x34)));
+        let out = c.run(account_frame()).expect("not dropped");
+        assert_eq!(
+            out.bytes,
+            account_frame().bytes,
+            "frame unchanged end to end"
+        );
+        assert!(
+            log.snapshot()[0].contains("exact=true"),
+            "{}",
+            log.snapshot()[0]
+        );
+    }
+
+    #[test]
+    fn roundtrip_ignores_other_opcodes() {
+        let rt = RoundtripRewrite::new(RingLog::new(2), 0x99);
+        assert!(rt.rebuild(&account_frame()).is_none());
     }
 
     #[test]

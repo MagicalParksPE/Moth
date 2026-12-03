@@ -26,6 +26,14 @@ pub fn boot() {
         log.clone(),
         512,
     )));
+    // First action sink (M4, step 1): round-trip the heartbeat channel (0x39)
+    // through decode→encode→Replace. Byte-exact, so behaviour is unchanged; it
+    // proves the rewrite path is live before any real edit/drop ships.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::RoundtripRewrite::new(
+        log.clone(),
+        0x39,
+    )));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",
