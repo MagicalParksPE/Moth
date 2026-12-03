@@ -127,6 +127,9 @@ dependencies = [
 [[package]]
 name = "moth-ui"
 version = "0.0.0"
+dependencies = [
+ "moth-wire",
+]
 
 [[package]]
 name = "moth-wire"

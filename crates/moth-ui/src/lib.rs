@@ -7,6 +7,8 @@
 //! The concrete op vocabulary (node kinds, props, slots) is captured by
 //! decoding real batches on-device (M2) and realised here (M5).
 
+pub mod batch;
+
 /// A named host slot UI can be mounted into (e.g. the composer action row).
 /// Names are resolved against the running build via `moth-host`.
 #[derive(Clone, Debug, PartialEq, Eq)]

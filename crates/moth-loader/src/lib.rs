@@ -44,6 +44,10 @@ pub fn boot() {
         "v9/science",
         "analytics",
     )));
+    // M5 capture: full hex of the first UI-op batches, to extend the view-op
+    // vocabulary decoded in moth-ui.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::BatchTap::new(log.clone(), 256, 80)));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",
