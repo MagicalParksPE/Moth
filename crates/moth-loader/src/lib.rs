@@ -16,9 +16,16 @@ pub fn boot() {
     moth_bridge::install_sink(Box::new(FrameLogger::default()));
     // First matching sink (M3): tap the store/settings channel (opcode 0x34)
     // so its calls are logged by method token. Only a `bridge` build swaps the
-    // slots and sees frames, so the tap is inert elsewhere.
+    // slots and sees frames, so the taps are inert elsewhere.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::MethodTap::new(log.clone(), 0x34)));
+    // Gap-finder: capture the full hex of any host-call payload that only
+    // decodes partially, so the next unproven TLV tag surfaces on any channel.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::RawTap::truncated_only(
+        log.clone(),
+        512,
+    )));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",

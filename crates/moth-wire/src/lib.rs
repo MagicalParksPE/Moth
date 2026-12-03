@@ -21,6 +21,8 @@
 
 use std::fmt;
 
+pub mod tlv;
+
 /// Which way a frame is travelling across the bridge.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
