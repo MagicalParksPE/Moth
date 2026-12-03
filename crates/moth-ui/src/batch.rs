@@ -6,10 +6,14 @@
 //!
 //! ```text
 //! batch   : 00 00 00 00  version:u8  op*            (ops run to end of buffer)
-//! op 0x02 : SetNode  node:u32  propCount:u16  prop * propCount
+//! op 0x01 : CreateNode  node:u32  kindLen:u16 kind:utf8  propCount:u16  prop*
+//! op 0x02 : SetNode     node:u32  propCount:u16  prop * propCount
+//! op 0x04 : NodeList     count:u32  nodeId:u32 * count   (child attachment)
+//! op 0x09 : Numeric      count:u32  word:u32 * count     (positional; some f32)
 //! prop    : key:u16  <typed value>      (moth_wire::tlv types, incl. 0x00 null)
-//! op 0x09 : Numeric  count:u32  word:u32 * count     (positional; some are f32)
 //! ```
+//!
+//! Observed node kinds (op 0x01): `text`, `view`, `sheet`, `scroll`, `modal`, …
 //!
 //! Node property *values* reuse the exact same typed encoding as host-call
 //! payloads, so [`moth_wire::tlv`] decodes them. Only confirmed ops are decoded;
@@ -24,8 +28,17 @@ pub const BATCH_MARKER: [u8; 4] = [0, 0, 0, 0];
 /// One decoded UI op.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    /// `0x02` — set typed properties on a node.
+    /// `0x01` — create a node of a named `kind` (`text`, `view`, `sheet`, …)
+    /// with initial typed properties.
+    CreateNode {
+        node: u32,
+        kind: String,
+        props: Vec<(u16, Tlv)>,
+    },
+    /// `0x02` — set typed properties on an existing node.
     SetNode { node: u32, props: Vec<(u16, Tlv)> },
+    /// `0x04` — a list of node ids (observed as child attachment / ordering).
+    NodeList(Vec<u32>),
     /// `0x09` — a positional list of 32-bit words (ints or floats, untagged on
     /// the wire; kept as raw `u32` for the caller to interpret).
     Numeric(Vec<u32>),
@@ -65,6 +78,36 @@ pub fn decode_batch(bytes: &[u8]) -> Option<Batch> {
         let opcode = bytes[pos];
         pos += 1;
         match opcode {
+            0x01 => {
+                // node:u32, kindLen:u16, kind:utf8, propCount:u16, then props.
+                if pos + 6 > bytes.len() {
+                    return Some(trunc(version, ops));
+                }
+                let node = rd_u32(bytes, pos);
+                let klen = rd_u16(bytes, pos + 4) as usize;
+                pos += 6;
+                if pos + klen + 2 > bytes.len() {
+                    return Some(trunc(version, ops));
+                }
+                let Ok(kind) = core::str::from_utf8(&bytes[pos..pos + klen]) else {
+                    return Some(trunc(version, ops));
+                };
+                let kind = kind.to_owned();
+                pos += klen;
+                let count = rd_u16(bytes, pos) as usize;
+                pos += 2;
+                let (props, next) = read_props(bytes, pos, count);
+                match next {
+                    Some(p) => {
+                        pos = p;
+                        ops.push(Op::CreateNode { node, kind, props });
+                    }
+                    None => {
+                        ops.push(Op::CreateNode { node, kind, props });
+                        return Some(trunc(version, ops));
+                    }
+                }
+            }
             0x02 => {
                 // node:u32, propCount:u16, then the props.
                 if pos + 6 > bytes.len() {
@@ -73,21 +116,30 @@ pub fn decode_batch(bytes: &[u8]) -> Option<Batch> {
                 let node = rd_u32(bytes, pos);
                 let count = rd_u16(bytes, pos + 4) as usize;
                 pos += 6;
-                let mut props = Vec::with_capacity(count.min(64));
-                for _ in 0..count {
-                    if pos + 2 > bytes.len() {
+                let (props, next) = read_props(bytes, pos, count);
+                match next {
+                    Some(p) => {
+                        pos = p;
+                        ops.push(Op::SetNode { node, props });
+                    }
+                    None => {
                         ops.push(Op::SetNode { node, props });
                         return Some(trunc(version, ops));
                     }
-                    let key = rd_u16(bytes, pos);
-                    let Some((val, next)) = tlv::decode_value_at(bytes, pos + 2) else {
-                        ops.push(Op::SetNode { node, props });
-                        return Some(trunc(version, ops));
-                    };
-                    props.push((key, val));
-                    pos = next;
                 }
-                ops.push(Op::SetNode { node, props });
+            }
+            0x04 => {
+                if pos + 4 > bytes.len() {
+                    return Some(trunc(version, ops));
+                }
+                let count = rd_u32(bytes, pos) as usize;
+                pos += 4;
+                if pos + count * 4 > bytes.len() {
+                    return Some(trunc(version, ops));
+                }
+                let ids = (0..count).map(|i| rd_u32(bytes, pos + i * 4)).collect();
+                pos += count * 4;
+                ops.push(Op::NodeList(ids));
             }
             0x09 => {
                 if pos + 4 > bytes.len() {
@@ -112,6 +164,25 @@ pub fn decode_batch(bytes: &[u8]) -> Option<Batch> {
         ops,
         truncated: false,
     })
+}
+
+/// Read `count` properties (`key:u16` + a TLV value) starting at `pos`. Returns
+/// the props plus the position past them, or `None` for the position if it ran
+/// short or hit an undecodable value (the props decoded so far are still valid).
+fn read_props(bytes: &[u8], mut pos: usize, count: usize) -> (Vec<(u16, Tlv)>, Option<usize>) {
+    let mut props = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        if pos + 2 > bytes.len() {
+            return (props, None);
+        }
+        let key = rd_u16(bytes, pos);
+        let Some((val, next)) = tlv::decode_value_at(bytes, pos + 2) else {
+            return (props, None);
+        };
+        props.push((key, val));
+        pos = next;
+    }
+    (props, Some(pos))
 }
 
 fn trunc(version: u8, ops: Vec<Op>) -> Batch {
@@ -198,6 +269,42 @@ mod tests {
         let batch = decode_batch(&b).expect("batch");
         assert!(!batch.truncated, "{batch:?}");
         assert_eq!(batch.ops, vec![Op::Numeric(vec![9, 90, 9, 89])]);
+    }
+
+    #[test]
+    fn decodes_createnode_with_kind_and_prop() {
+        // op 0x01: create node 0x100 kind "view" with one string prop (key 147).
+        let b = [
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, // node 0x100
+            0x04, 0x00, b'v', b'i', b'e', b'w', // kind "view"
+            0x01, 0x00, // propCount 1
+            0x93, 0x00, 0x06, 0x03, 0x00, 0x00, 0x00, b'a', b'b', b'c', // key147 "abc"
+        ];
+        let batch = decode_batch(&b).expect("batch");
+        assert!(!batch.truncated, "{batch:?}");
+        assert_eq!(
+            batch.ops,
+            vec![Op::CreateNode {
+                node: 0x100,
+                kind: "view".into(),
+                props: vec![(147, Tlv::Str("abc".into()))],
+            }]
+        );
+    }
+
+    #[test]
+    fn decodes_nodelist_then_stops_at_unknown_op() {
+        // Real op 0x04: 4 child node ids, then an unknown op 0x03 begins.
+        let b = [
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x04, 0x00, 0x00, 0x00, 0x62, 0x30, 0x00, 0x00,
+            0x63, 0x30, 0x00, 0x00, 0x64, 0x30, 0x00, 0x00, 0x65, 0x30, 0x00, 0x00, 0x03,
+        ];
+        let batch = decode_batch(&b).expect("batch");
+        assert!(batch.truncated, "stops at op 0x03");
+        assert_eq!(
+            batch.ops,
+            vec![Op::NodeList(vec![0x3062, 0x3063, 0x3064, 0x3065])]
+        );
     }
 
     #[test]
