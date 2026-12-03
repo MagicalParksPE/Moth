@@ -53,6 +53,40 @@ pub struct Answer {
 static ORIG_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CALL: AtomicUsize = AtomicUsize::new(0);
 
+// DIAGNOSTIC (M3, temporary): capture the host-call answer struct for the first
+// calls so the two observed `Answer` variants can be decoded, which is needed
+// to synthesise a safe answer for a *dropped* guest→host call. Remove once the
+// variants are understood.
+static ANSWER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+/// Log the input opcode and the returned answer words (flag/len/ptr) for the
+/// first ~32 host calls, to `Documents/moth-answer.txt` (synchronous append).
+unsafe fn answer_probe(bytes: *const u8, len: usize, a: &Answer) {
+    if ANSWER_PROBES.fetch_add(1, Ordering::SeqCst) >= 32 {
+        return;
+    }
+    // Guest→host frames are `01 00 <op:u16> …`; read the opcode if present.
+    let op = if !bytes.is_null() && len >= 4 {
+        u16::from_le_bytes([*bytes.add(2), *bytes.add(3)])
+    } else {
+        0
+    };
+    if let Ok(home) = std::env::var("HOME") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{home}/Documents/moth-answer.txt"))
+        {
+            let _ = writeln!(
+                f,
+                "answer op={op:#06x} inlen={len} flag={:#x} len={} ptr={:p}",
+                a.flag, a.len, a.ptr
+            );
+        }
+    }
+}
+
 /// Addresses of the two writable vtable slots to swap.
 pub struct Slots {
     pub dispatch_slot: *mut usize,
@@ -351,7 +385,9 @@ unsafe extern "C" fn moth_call(data: *mut c_void, bytes: *const u8, len: usize) 
     match super::process(Direction::GuestToHost, input) {
         Some(outb) => {
             let (p, l) = forward_ptr(bytes, len, &outb);
-            orig(data, p, l)
+            let a = orig(data, p, l);
+            answer_probe(bytes, len, &a);
+            a
         }
         // Dropping a guest→host call needs a synthesised answer the host
         // tolerates, which is unverified; no drop-sinks run yet, so this path is
