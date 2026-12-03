@@ -34,6 +34,16 @@ pub fn boot() {
         log.clone(),
         0x39,
     )));
+    // First behaviour-changing sink (M4, step 2): drop the /science analytics
+    // POST on the REST channel (0x2b). Fire-and-forget telemetry, so the empty
+    // synthesised answer is low-risk; tightly scoped by the URL needle.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::DropMatch::new(
+        log.clone(),
+        0x2b,
+        "v9/science",
+        "analytics",
+    )));
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",
