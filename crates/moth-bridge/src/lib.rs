@@ -477,6 +477,77 @@ impl Sink for RoundtripRewrite {
     }
 }
 
+/// First behaviour-changing sink (M4, step 2): drop a specific call. Matches a
+/// frame by `opcode` **and** a byte `needle` anywhere in its payload (e.g. a URL
+/// fragment), and returns [`Action::Drop`] for it — the real host-call is never
+/// made, and the trampoline hands the guest an empty answer (`Answer::empty`).
+/// Every other frame passes untouched.
+///
+/// Scope it tightly: the needle makes it drop exactly the one call you mean
+/// (e.g. the `/science` analytics POST), not a whole channel.
+pub struct DropMatch {
+    log: RingLog,
+    opcode: u16,
+    needle: Vec<u8>,
+    label: &'static str,
+}
+
+impl DropMatch {
+    #[must_use]
+    pub fn new(log: RingLog, opcode: u16, needle: &str, label: &'static str) -> Self {
+        Self {
+            log,
+            opcode,
+            needle: needle.as_bytes().to_vec(),
+            label,
+        }
+    }
+
+    /// Does this frame match the opcode and contain the needle in its payload?
+    #[must_use]
+    pub fn matches(&self, frame: &Frame) -> bool {
+        let Some(h) = frame.header() else {
+            return false;
+        };
+        if h.opcode != Some(self.opcode) {
+            return false;
+        }
+        contains(frame.payload(), &self.needle)
+    }
+}
+
+/// Byte-substring search (small needles, so the naive scan is fine).
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return needle.is_empty();
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+impl Sink for DropMatch {
+    fn name(&self) -> &str {
+        "drop-match"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.matches(frame) {
+            let seq = frame
+                .header()
+                .and_then(|h| h.seq)
+                .map_or_else(|| "-".to_string(), |s| format!("{s:#x}"));
+            self.log.push(format!(
+                "DROP op={:#04x} seq={seq} len={} ({})",
+                self.opcode,
+                frame.bytes.len(),
+                self.label
+            ));
+            Action::Drop
+        } else {
+            Action::Pass
+        }
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -668,6 +739,58 @@ mod tests {
     fn roundtrip_ignores_other_opcodes() {
         let rt = RoundtripRewrite::new(RingLog::new(2), 0x99);
         assert!(rt.rebuild(&account_frame()).is_none());
+    }
+
+    // A guest→host 0x2b (REST) frame whose payload contains a URL.
+    fn rest_frame(url: &str) -> Frame {
+        let mut bytes = vec![
+            0x01, 0x00, 0x2b, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // 16-byte header, op=0x2b
+        ];
+        bytes.extend_from_slice(b"POST ");
+        bytes.extend_from_slice(url.as_bytes());
+        Frame {
+            direction: Direction::GuestToHost,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn drop_match_drops_only_the_targeted_call() {
+        let log = RingLog::new(4);
+        let science = DropMatch::new(log.clone(), 0x2b, "v9/science", "analytics");
+        assert!(science.matches(&rest_frame("https://discord.com/api/v9/science")));
+        assert!(!science.matches(&rest_frame("https://discord.com/api/v9/users/@me")));
+        // Right needle but wrong opcode → no match.
+        assert!(!DropMatch::new(log.clone(), 0x34, "v9/science", "x")
+            .matches(&rest_frame("https://discord.com/api/v9/science")));
+
+        let mut c = SinkChain::new();
+        c.install(Box::new(DropMatch::new(
+            log.clone(),
+            0x2b,
+            "v9/science",
+            "analytics",
+        )));
+        assert!(
+            c.run(rest_frame("https://discord.com/api/v9/science"))
+                .is_none(),
+            "targeted call is dropped"
+        );
+        assert!(
+            c.run(rest_frame("https://discord.com/api/v9/users/@me"))
+                .is_some(),
+            "other calls pass"
+        );
+        assert!(log.snapshot().iter().any(|l| l.contains("DROP op=0x2b")));
+    }
+
+    #[test]
+    fn contains_matches_and_rejects() {
+        assert!(contains(b"abcdef", b"cde"));
+        assert!(!contains(b"abcdef", b"xyz"));
+        assert!(contains(b"abc", b"")); // empty needle
+        assert!(!contains(b"ab", b"abc")); // needle longer than haystack
     }
 
     #[test]
