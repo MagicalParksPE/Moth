@@ -38,6 +38,9 @@ jobs:
       # `engine` feature so the default build above stays light.
       - run: cargo clippy -p moth-runtime --features engine --all-targets -- -D warnings
       - run: cargo test -p moth-runtime --features engine
+      # M6 plugin sink (bridge + engine): host-side logic, QuickJS vendored.
+      - run: cargo clippy -p moth-bridge --features plugins --all-targets -- -D warnings
+      - run: cargo test -p moth-bridge --features plugins
       # Self-contained: the against-binaries validation is #[ignore] and runs
       # only with MOTH_* env vars pointing at (never-committed) Discord binaries.
 
@@ -123,6 +126,21 @@ jobs:
         with:
           name: libmoth-bridge-dylib-${{ github.sha }}
           path: artifact-bridge/libmoth-bridge.dylib
+          if-no-files-found: ignore
+      # --features plugins: bridge + the QuickJS plugin runtime, linking the
+      # vendored QuickJS for iOS. Installs the sample plugin (observe-mode).
+      - name: Build + collect plugins dylib (best-effort)
+        continue-on-error: true
+        run: |
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features plugins
+          mkdir -p artifact-plugins
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact-plugins/libmoth-plugins.dylib
+      - name: Upload plugins dylib
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-plugins-dylib-${{ github.sha }}
+          path: artifact-plugins/libmoth-plugins.dylib
           if-no-files-found: ignore
 
   sdk:

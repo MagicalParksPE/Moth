@@ -81,7 +81,9 @@ name = "moth-bridge"
 version = "0.0.0"
 dependencies = [
  "log",
+ "moth-api",
  "moth-locate",
+ "moth-runtime",
  "moth-sigscan",
  "moth-ui",
  "moth-wire",
@@ -97,10 +99,12 @@ version = "0.0.0"
 dependencies = [
  "ctor",
  "log",
+ "moth-api",
  "moth-bridge",
  "moth-logview",
  "moth-macho",
  "moth-recon",
+ "moth-runtime",
 ]
 
 [[package]]
