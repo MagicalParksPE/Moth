@@ -33,6 +33,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace
+      # M6 plugin engine (QuickJS): source is vendored by rquickjs-sys, so this
+      # builds with the runner's C toolchain and no network. Kept behind the
+      # `engine` feature so the default build above stays light.
+      - run: cargo clippy -p moth-runtime --features engine --all-targets -- -D warnings
+      - run: cargo test -p moth-runtime --features engine
       # Self-contained: the against-binaries validation is #[ignore] and runs
       # only with MOTH_* env vars pointing at (never-committed) Discord binaries.
 

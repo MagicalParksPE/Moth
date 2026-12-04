@@ -10,9 +10,12 @@ publish = false
 # The real embedded JS engine. Off by default so host builds/CI stay light;
 # turn on once M6 wiring begins. Pulls in a QuickJS binding (e.g. rquickjs).
 default = []
-engine = []
+engine = ["dep:rquickjs"]
 
 [dependencies]
 moth-api.workspace = true
 thiserror.workspace = true
 log.workspace = true
+# QuickJS binding; source is vendored by rquickjs-sys (no network at build).
+# Pulled in only with the `engine` feature so default/CI builds stay light.
+rquickjs = { version = "0.11", default-features = false, optional = true }
