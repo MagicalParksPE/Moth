@@ -11,6 +11,12 @@ publish = false
 # turn on once M6 wiring begins. Pulls in a QuickJS binding (e.g. rquickjs).
 default = []
 engine = ["dep:rquickjs"]
+# engine, but generate the QuickJS FFI bindings at build time via bindgen
+# instead of the crate's prebuilt ones. rquickjs-sys 0.11 ships prebuilt
+# bindings for a fixed target set that excludes aarch64-apple-ios, so the iOS
+# cross-build needs this; it requires libclang on the builder (present on the
+# macOS CI runner via Xcode). Off by default so host/Linux builds stay light.
+engine-bindgen = ["engine", "rquickjs/bindgen"]
 
 [dependencies]
 moth-api.workspace = true

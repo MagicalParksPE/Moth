@@ -27,6 +27,10 @@ bridge = ["locate"]
 # Run real plugins on-device: `bridge` + the QuickJS plugin runtime (vendored,
 # links on the macOS runner). Installs the sample plugin as a PluginSink.
 plugins = ["bridge", "moth-bridge/plugins", "dep:moth-runtime", "dep:moth-api"]
+# `plugins` with build-time bindgen for the QuickJS FFI, so the plugin dylib
+# cross-compiles to aarch64-apple-ios. This is the feature the iOS CI build
+# uses; it requires libclang (present on the macOS runner via Xcode).
+plugins-bindgen = ["plugins", "moth-bridge/plugins-bindgen"]
 
 [dependencies]
 moth-bridge.workspace = true
