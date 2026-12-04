@@ -24,6 +24,9 @@ locate = ["recon", "moth-bridge/ios-bridge"]
 # confirmed on-device — see docs/m2-ondevice-runbook.md. A bad ABI can crash
 # Discord; recovery is removing the injected dylib (use the recon/locate build).
 bridge = ["locate"]
+# Run real plugins on-device: `bridge` + the QuickJS plugin runtime (vendored,
+# links on the macOS runner). Installs the sample plugin as a PluginSink.
+plugins = ["bridge", "moth-bridge/plugins", "dep:moth-runtime", "dep:moth-api"]
 
 [dependencies]
 moth-bridge.workspace = true
@@ -31,6 +34,8 @@ log.workspace = true
 moth-recon = { workspace = true, optional = true }
 moth-logview = { workspace = true, optional = true }
 moth-macho = { workspace = true, optional = true }
+moth-runtime = { workspace = true, optional = true }
+moth-api = { workspace = true, optional = true }
 
 # iOS-only: registers a dyld load-time constructor (__mod_init_func) so the
 # injected dylib actually runs when Discord loads it. Not needed on host.

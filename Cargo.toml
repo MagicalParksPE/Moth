@@ -41,6 +41,7 @@ moth-recon = { path = "crates/moth-recon" }
 moth-logview = { path = "crates/moth-logview" }
 moth-locate = { path = "crates/moth-locate" }
 moth-ui = { path = "crates/moth-ui" }
+moth-runtime = { path = "crates/moth-runtime" }
 
 # Third-party (declared centrally; enable per crate)
 thiserror = "2"

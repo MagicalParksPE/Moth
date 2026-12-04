@@ -1,6 +1,10 @@
 // Bundle each example plugin (examples/<name>/index.ts) to dist/<name>/index.js.
-// Pins one place the final QuickJS module format will be decided (M6); for now
-// ESM is a reasonable default and proves the TS -> JS pipeline.
+//
+// Output is an IIFE that assigns the module's exports to the global
+// `MothPlugin`, so the QuickJS runtime can read the plugin's default export as
+// `globalThis.MothPlugin.default` after evaluating the (module-free) script.
+// The tiny SDK helpers (definePlugin/replace/drop) bundle inline, so the script
+// has no import/module dependencies at runtime.
 import { build } from "esbuild";
 import { existsSync, readdirSync } from "node:fs";
 
@@ -19,7 +23,8 @@ if (entryPoints.length === 0) {
 await build({
   entryPoints,
   bundle: true,
-  format: "esm",
+  format: "iife",
+  globalName: "MothPlugin",
   platform: "neutral",
   target: "es2020",
   outbase: EXAMPLES,
@@ -27,4 +32,4 @@ await build({
   logLevel: "info",
 });
 
-console.log(`bundled ${entryPoints.length} plugin(s)`);
+console.log(`bundled ${entryPoints.length} plugin(s) as IIFE (global MothPlugin)`);

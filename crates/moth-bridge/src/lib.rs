@@ -738,6 +738,82 @@ impl Sink for TintSink {
     }
 }
 
+/// Runs a real plugin against live traffic (M6). Behind the `plugins` feature
+/// because it pulls in the QuickJS runtime.
+///
+/// QuickJS is single-threaded (`!Send`), so the runtime lives on its own thread
+/// and owns the loaded plugins; the sink forwards outbound message content to it
+/// over a channel. For now it works on **outbound message sends** (REST `0x2b`
+/// with a JSON `"content"`): the plugin thread runs the plugin's `onSend` and
+/// **logs the verdict**. Applying the rewrite is held until an on-device run
+/// confirms QuickJS runs inside Discord and the content is extracted correctly;
+/// then it becomes a round-trip on the channel. Observe-only today — every frame
+/// passes through unchanged, and the channel send never blocks the bridge.
+#[cfg(feature = "plugins")]
+pub struct PluginSink {
+    tx: std::sync::mpsc::Sender<String>,
+}
+
+#[cfg(feature = "plugins")]
+impl PluginSink {
+    /// Spawn the runtime thread, load `plugin`, and watch outbound messages.
+    #[must_use]
+    pub fn new(log: RingLog, plugin: moth_runtime::Plugin) -> Self {
+        use moth_runtime::PluginRuntime as _;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let id = plugin.id.clone();
+            let mut rt = moth_runtime::engine::JsRuntime::new();
+            match rt.load(plugin) {
+                Ok(()) => log.push(format!("plugin: loaded {id}")),
+                Err(e) => log.push(format!("plugin: load failed {id}: {e}")),
+            }
+            while let Ok(content) = rx.recv() {
+                match rt.on_send(&id, &content) {
+                    moth_api::Verdict::Keep => {}
+                    moth_api::Verdict::Replace(new) => {
+                        log.push(format!(
+                            "plugin {id}: onSend would replace {content:?} -> {new:?}"
+                        ));
+                    }
+                    moth_api::Verdict::Drop => {
+                        log.push(format!("plugin {id}: onSend would drop {content:?}"));
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+}
+
+/// Extract the value of a JSON `"content":"..."` field (naive: stops at the
+/// first unescaped quote). Enough to observe outbound message text.
+#[cfg(feature = "plugins")]
+fn json_content(bytes: &[u8]) -> Option<String> {
+    let needle = b"\"content\":\"";
+    let start = bytes.windows(needle.len()).position(|w| w == needle)? + needle.len();
+    let rest = &bytes[start..];
+    let end = rest.iter().position(|&b| b == b'"')?;
+    core::str::from_utf8(&rest[..end]).ok().map(str::to_owned)
+}
+
+#[cfg(feature = "plugins")]
+impl Sink for PluginSink {
+    fn name(&self) -> &str {
+        "plugin"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        // Outbound message sends only: REST channel with a JSON content field.
+        if frame.header().and_then(|h| h.opcode) == Some(0x2b) {
+            if let Some(content) = json_content(&frame.bytes) {
+                let _ = self.tx.send(content); // fire-and-forget; never blocks
+            }
+        }
+        Action::Pass // observe-only — never mutates the frame
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
@@ -1065,6 +1141,16 @@ mod tests {
         let lines = log.snapshot();
         assert_eq!(lines.len(), 1, "one batch within budget: {lines:?}");
         assert!(lines[0].starts_with("batch len=14"), "{}", lines[0]);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn json_content_extracts_message_text() {
+        assert_eq!(
+            super::json_content(br#"POST {"content":"hi there","nonce":"1"}"#),
+            Some("hi there".to_string())
+        );
+        assert_eq!(super::json_content(b"GET /api/v9/users/@me"), None);
     }
 
     #[test]

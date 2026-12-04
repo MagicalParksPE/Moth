@@ -57,6 +57,19 @@ pub fn boot() {
     // the Moth tint through the UI-op encoder. Visible and reversible.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::TintSink::new(log.clone())));
+    // M6: run the real sample plugin against live traffic, if enabled. Toggle
+    // (until the settings UI lands): the plugin is on unless a file named
+    // `moth-plugins-off.txt` exists in the app's Documents — the user's manual
+    // enable/disable switch. The plugin runs on its own thread (QuickJS).
+    #[cfg(feature = "plugins")]
+    if plugins_enabled() {
+        moth_bridge::install_sink(Box::new(moth_bridge::PluginSink::new(
+            log.clone(),
+            sample_plugin(),
+        )));
+    } else {
+        log.push("plugins: disabled (moth-plugins-off.txt present)");
+    }
     log.push("moth-loader: boot");
     log::info!(
         "moth-loader: boot ({} sink(s))",
@@ -70,6 +83,33 @@ pub fn boot() {
     recon::start(log);
     #[cfg(not(all(target_os = "ios", feature = "recon")))]
     let _ = log; // viewer + image recon only run in an iOS `recon` build
+}
+
+/// The bundled sample plugin (text-replace), granted `messages` so its `onSend`
+/// runs. The bundle is produced by `sdk/build.mjs` (esbuild IIFE).
+#[cfg(feature = "plugins")]
+fn sample_plugin() -> moth_runtime::Plugin {
+    moth_runtime::Plugin {
+        id: "text-replace".into(),
+        name: "Text Replace".into(),
+        version: "0.1.0".into(),
+        author: "moth".into(),
+        grants: moth_api::Grants::from_iter([moth_api::Capability::Messages]),
+        source: include_str!("plugins/text-replace.js").into(),
+        enabled: true,
+    }
+}
+
+/// Plugins are enabled unless the user has placed `moth-plugins-off.txt` in the
+/// app's Documents directory. A stand-in for the settings toggle until M5's UI.
+#[cfg(feature = "plugins")]
+fn plugins_enabled() -> bool {
+    match std::env::var("HOME") {
+        Ok(home) => {
+            !std::path::Path::new(&format!("{home}/Documents/moth-plugins-off.txt")).exists()
+        }
+        Err(_) => true,
+    }
 }
 
 /// iOS launch hook (manual symbol). Prefer the auto-run [`moth_ctor`] below;

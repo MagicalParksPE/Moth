@@ -12,6 +12,9 @@ default = []
 # because it can only be compiled on macOS and validated on-device (M2). Enable
 # on your Mac while bringing the bridge up. See docs/m2-bridge-bringup.md.
 ios-bridge = ["dep:moth-locate", "dep:moth-sigscan"]
+# Run real plugins in a sink: pulls in the QuickJS-backed runtime. Heavier
+# build (vendored QuickJS), so it is opt-in.
+plugins = ["dep:moth-runtime", "dep:moth-api", "moth-runtime/engine"]
 
 [dependencies]
 moth-wire.workspace = true
@@ -19,3 +22,5 @@ moth-ui.workspace = true
 log.workspace = true
 moth-locate = { workspace = true, optional = true }
 moth-sigscan = { workspace = true, optional = true }
+moth-runtime = { workspace = true, optional = true }
+moth-api = { workspace = true, optional = true }
