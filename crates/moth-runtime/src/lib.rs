@@ -13,6 +13,10 @@
 
 use moth_api::Grants;
 
+/// The real QuickJS-backed runtime, available with the `engine` feature.
+#[cfg(feature = "engine")]
+pub mod engine;
+
 /// A plugin as loaded from the manifest + its bundled JS.
 #[derive(Clone, Debug)]
 pub struct Plugin {
@@ -72,14 +76,6 @@ impl PluginRuntime for DryRuntime {
     fn loaded(&self) -> Vec<String> {
         self.plugins.iter().map(|p| p.id.clone()).collect()
     }
-}
-
-/// The real QuickJS-backed runtime (M6). Only compiled with `--features engine`.
-#[cfg(feature = "engine")]
-pub mod quickjs {
-    //! TODO(M6): embed QuickJS (e.g. rquickjs), one isolated context per
-    //! plugin, expose the `moth-api` host functions guarded by the plugin's
-    //! grants, route gateway/rewrite/send/ui/command callbacks.
 }
 
 #[cfg(test)]
