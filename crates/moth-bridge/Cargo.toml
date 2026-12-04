@@ -15,6 +15,10 @@ ios-bridge = ["dep:moth-locate", "dep:moth-sigscan"]
 # Run real plugins in a sink: pulls in the QuickJS-backed runtime. Heavier
 # build (vendored QuickJS), so it is opt-in.
 plugins = ["dep:moth-runtime", "dep:moth-api", "moth-runtime/engine"]
+# `plugins`, but with build-time bindgen for the QuickJS FFI so the engine
+# cross-compiles to aarch64-apple-ios (rquickjs-sys ships no prebuilt iOS
+# bindings). Used by the iOS build; needs libclang on the builder.
+plugins-bindgen = ["plugins", "moth-runtime/engine-bindgen"]
 
 [dependencies]
 moth-wire.workspace = true

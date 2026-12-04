@@ -127,12 +127,18 @@ jobs:
           name: libmoth-bridge-dylib-${{ github.sha }}
           path: artifact-bridge/libmoth-bridge.dylib
           if-no-files-found: ignore
-      # --features plugins: bridge + the QuickJS plugin runtime, linking the
-      # vendored QuickJS for iOS. Installs the sample plugin (observe-mode).
+      # --features plugins-bindgen: bridge + the QuickJS plugin runtime, linking
+      # the vendored QuickJS for iOS. `plugins-bindgen` (not `plugins`) generates
+      # the QuickJS FFI bindings at build time with bindgen — rquickjs-sys 0.11
+      # ships no prebuilt bindings for aarch64-apple-ios. bindgen uses libclang
+      # from Xcode; LIBCLANG_PATH points at it so bindgen finds it reliably.
+      # Installs the sample plugin (observe-mode).
       - name: Build + collect plugins dylib (best-effort)
         continue-on-error: true
+        env:
+          LIBCLANG_PATH: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib
         run: |
-          cargo build -p moth-loader --release --target aarch64-apple-ios --features plugins
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features plugins-bindgen
           mkdir -p artifact-plugins
           cp target/aarch64-apple-ios/release/libmoth.dylib artifact-plugins/libmoth-plugins.dylib
       - name: Upload plugins dylib
