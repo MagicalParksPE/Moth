@@ -7,7 +7,7 @@
 // capability enforcement from moth_api realised at the JS boundary.
 
 use crate::{Plugin, PluginRuntime, RuntimeError};
-use moth_api::Capability;
+use moth_api::{Capability, Grants, Verdict};
 use rquickjs::{CatchResultExt, Context, Function, Object, Runtime};
 
 /// A plugin that is loaded and live in its own JS context.
@@ -15,7 +15,8 @@ struct Loaded {
     id: String,
     // The runtime must outlive the context; kept alive here, dropped on unload.
     _rt: Runtime,
-    _ctx: Context,
+    ctx: Context,
+    grants: Grants,
 }
 
 /// QuickJS-backed [`PluginRuntime`]. One isolated runtime+context per plugin.
@@ -82,7 +83,8 @@ impl PluginRuntime for JsRuntime {
         self.loaded.push(Loaded {
             id: plugin.id,
             _rt: rt,
-            _ctx: ctx,
+            ctx,
+            grants: plugin.grants,
         });
         Ok(())
     }
@@ -93,6 +95,59 @@ impl PluginRuntime for JsRuntime {
 
     fn loaded(&self) -> Vec<String> {
         self.loaded.iter().map(|p| p.id.clone()).collect()
+    }
+}
+
+impl JsRuntime {
+    /// Dispatch `content` to a plugin's JS hook function (a global named `hook`,
+    /// e.g. `onInbound`) and turn its return value into a [`Verdict`]:
+    /// a string → `Replace`, `false` → `Drop`, anything else (incl. a missing
+    /// hook, an exception, or no change) → `Keep`. The hook is only invoked if
+    /// the plugin holds `cap`; otherwise the frame is left untouched. A hook
+    /// that throws is logged and treated as `Keep`, so a buggy plugin can never
+    /// block or corrupt traffic.
+    #[must_use]
+    pub fn dispatch(&self, id: &str, hook: &str, cap: Capability, content: &str) -> Verdict {
+        let Some(p) = self.loaded.iter().find(|p| p.id == id) else {
+            return Verdict::Keep;
+        };
+        if !p.grants.has(cap) {
+            return Verdict::Keep;
+        }
+        p.ctx.with(|ctx| {
+            let Ok(func) = ctx.globals().get::<_, Function>(hook) else {
+                return Verdict::Keep; // plugin didn't define this hook
+            };
+            let ret = func
+                .call::<_, rquickjs::Value>((content.to_string(),))
+                .catch(&ctx);
+            let val = match ret {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("[plugin {id}] {hook} threw: {e}");
+                    return Verdict::Keep;
+                }
+            };
+            if let Some(s) = val.as_string() {
+                return s.to_string().map_or(Verdict::Keep, Verdict::Replace);
+            }
+            if val.as_bool() == Some(false) {
+                return Verdict::Drop;
+            }
+            Verdict::Keep
+        })
+    }
+
+    /// Inbound-message hook (`onInbound`), gated by [`Capability::Rewrite`].
+    #[must_use]
+    pub fn rewrite_inbound(&self, id: &str, content: &str) -> Verdict {
+        self.dispatch(id, "onInbound", Capability::Rewrite, content)
+    }
+
+    /// Outbound-message hook (`onSend`), gated by [`Capability::Messages`].
+    #[must_use]
+    pub fn on_send(&self, id: &str, content: &str) -> Verdict {
+        self.dispatch(id, "onSend", Capability::Messages, content)
     }
 }
 
@@ -178,6 +233,82 @@ mod tests {
         ))
         .expect("b has a fresh global scope");
         assert_eq!(rt.loaded().len(), 2);
+    }
+
+    #[test]
+    fn inbound_hook_rewrites_content() {
+        let mut rt = JsRuntime::new();
+        rt.load(plugin(
+            "upper",
+            "function onInbound(c) { return c.toUpperCase(); }",
+            Grants::from_iter([Capability::Rewrite]),
+        ))
+        .unwrap();
+        assert_eq!(
+            rt.rewrite_inbound("upper", "hello"),
+            Verdict::Replace("HELLO".into())
+        );
+    }
+
+    #[test]
+    fn hook_returning_false_drops() {
+        let mut rt = JsRuntime::new();
+        rt.load(plugin(
+            "blocker",
+            r#"function onInbound(c) { return c.includes("spam") ? false : undefined; }"#,
+            Grants::from_iter([Capability::Rewrite]),
+        ))
+        .unwrap();
+        assert_eq!(rt.rewrite_inbound("blocker", "buy spam now"), Verdict::Drop);
+        assert_eq!(rt.rewrite_inbound("blocker", "hi there"), Verdict::Keep);
+    }
+
+    #[test]
+    fn hook_not_called_without_capability() {
+        // Plugin defines onInbound but lacks Rewrite → never dispatched.
+        let mut rt = JsRuntime::new();
+        rt.load(plugin(
+            "ungranted",
+            "function onInbound(c) { return c.toUpperCase(); }",
+            Grants::new(),
+        ))
+        .unwrap();
+        assert_eq!(rt.rewrite_inbound("ungranted", "hello"), Verdict::Keep);
+    }
+
+    #[test]
+    fn missing_hook_and_thrown_hook_keep() {
+        let mut rt = JsRuntime::new();
+        rt.load(plugin(
+            "nohook",
+            "moth.log('no hooks here');",
+            Grants::from_iter([Capability::Rewrite]),
+        ))
+        .unwrap();
+        assert_eq!(rt.rewrite_inbound("nohook", "x"), Verdict::Keep);
+
+        rt.load(plugin(
+            "thrower",
+            "function onInbound(c) { throw new Error('boom'); }",
+            Grants::from_iter([Capability::Rewrite]),
+        ))
+        .unwrap();
+        assert_eq!(rt.rewrite_inbound("thrower", "x"), Verdict::Keep);
+    }
+
+    #[test]
+    fn on_send_uses_messages_capability() {
+        let mut rt = JsRuntime::new();
+        rt.load(plugin(
+            "sender",
+            r#"function onSend(c) { return c.replace(/badword/g, "****"); }"#,
+            Grants::from_iter([Capability::Messages]),
+        ))
+        .unwrap();
+        assert_eq!(
+            rt.on_send("sender", "a badword here"),
+            Verdict::Replace("a **** here".into())
+        );
     }
 
     #[test]
