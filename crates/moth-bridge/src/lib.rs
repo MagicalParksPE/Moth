@@ -770,7 +770,12 @@ impl PluginSink {
             }
             while let Ok(content) = rx.recv() {
                 match rt.on_send(&id, &content) {
-                    moth_api::Verdict::Keep => {}
+                    // Observe-mode: log every handled send, Keep included, so an
+                    // on-device log proves the runtime loaded and is receiving
+                    // outbound content even when nothing matches a rewrite rule.
+                    moth_api::Verdict::Keep => {
+                        log.push(format!("plugin {id}: onSend kept {content:?}"));
+                    }
                     moth_api::Verdict::Replace(new) => {
                         log.push(format!(
                             "plugin {id}: onSend would replace {content:?} -> {new:?}"
