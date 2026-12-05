@@ -738,6 +738,83 @@ impl Sink for TintSink {
     }
 }
 
+/// UI recon for M5: decode guest→host UI-op batches with `moth-ui` and log the
+/// view tree's shape — each `CreateNode`'s id/kind and any string-valued props
+/// (so text nodes, the prop key that carries their text, and a safe node
+/// template are all visible), plus `NodeList` child lists (so a mount container
+/// can be chosen). Observe-only; a `budget` of logged lines bounds it so a
+/// multi-KB batch can't flood the ring. Open the screen you want to augment and
+/// read the decoded tree — unlike `BatchTap`'s truncated hex, this is complete
+/// and already decoded.
+pub struct UiProbe {
+    log: RingLog,
+    budget: usize,
+}
+
+impl UiProbe {
+    #[must_use]
+    pub fn new(log: RingLog, budget: usize) -> Self {
+        Self { log, budget }
+    }
+}
+
+impl Sink for UiProbe {
+    fn name(&self) -> &str {
+        "ui-probe"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.budget == 0 || frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        for op in &batch.ops {
+            if self.budget == 0 {
+                break;
+            }
+            match op {
+                moth_ui::batch::Op::CreateNode { node, kind, props } => {
+                    let strings: Vec<String> = props
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            moth_wire::tlv::Tlv::Str(s) if !s.is_empty() => {
+                                Some(format!("{k}={s:?}"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // Log container kinds always (to find a mount point) and any
+                    // node that carries visible text (template + labels).
+                    let structural = matches!(
+                        kind.as_str(),
+                        "sheet" | "scroll" | "modal" | "stack" | "view"
+                    );
+                    if !strings.is_empty() || structural {
+                        self.log.push(format!(
+                            "ui: create #{node} kind={kind} {}",
+                            strings.join(" ")
+                        ));
+                        self.budget -= 1;
+                    }
+                }
+                moth_ui::batch::Op::NodeList(ids) => {
+                    let head: Vec<u32> = ids.iter().take(12).copied().collect();
+                    self.log.push(format!(
+                        "ui: children n={} ids={head:?}{}",
+                        ids.len(),
+                        if ids.len() > 12 { " …" } else { "" }
+                    ));
+                    self.budget -= 1;
+                }
+                _ => {}
+            }
+        }
+        Action::Pass // observe-only
+    }
+}
+
 /// Runs a real plugin against live traffic (M6). Behind the `plugins` feature
 /// because it pulls in the QuickJS runtime.
 ///
@@ -1224,6 +1301,48 @@ mod tests {
         let lines = log.snapshot();
         assert_eq!(lines.len(), 1, "one batch within budget: {lines:?}");
         assert!(lines[0].starts_with("batch len=14"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn ui_probe_logs_text_nodes_and_children() {
+        use moth_ui::batch::{encode_batch, Batch, Op};
+        use moth_wire::tlv::Tlv;
+        let batch = Batch {
+            version: 1,
+            ops: vec![
+                Op::CreateNode {
+                    node: 7,
+                    kind: "text".to_owned(),
+                    props: vec![(200, Tlv::Str("Settings".to_owned())), (12, Tlv::U32(1))],
+                },
+                Op::CreateNode {
+                    node: 8,
+                    kind: "scroll".to_owned(),
+                    props: vec![],
+                },
+                Op::NodeList(vec![7, 8]),
+            ],
+            truncated: false,
+        };
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: encode_batch(&batch),
+        };
+        let log = RingLog::new(16);
+        let mut probe = UiProbe::new(log.clone(), 600);
+        assert!(matches!(probe.on_frame(&frame), Action::Pass));
+        let lines = log.snapshot();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("kind=text") && l.contains("Settings")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("kind=scroll")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("children n=2")),
+            "{lines:?}"
+        );
     }
 
     #[cfg(feature = "plugins")]

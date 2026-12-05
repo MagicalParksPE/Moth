@@ -307,6 +307,10 @@ dependencies = [
 [[package]]
 name = "moth-settings"
 version = "0.0.0"
+dependencies = [
+ "moth-ui",
+ "moth-wire",
+]
 
 [[package]]
 name = "moth-sigscan"

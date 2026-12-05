@@ -48,6 +48,11 @@ pub fn boot() {
     // vocabulary decoded in moth-ui.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::BatchTap::new(log.clone(), 256, 80)));
+    // M5 UI recon: decode the guest→host view tree and log node kinds, visible
+    // text, and child lists — so the settings page's mount container and a safe
+    // text-node template can be read from an on-device capture (open Settings).
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::UiProbe::new(log.clone(), 600)));
     // M5 proof: round-trip UI-op batches through decode→encode→Replace. Byte-
     // exact, so the UI is unchanged; confirms the batch encoder is faithful on
     // live view traffic before Moth emits its own UI.

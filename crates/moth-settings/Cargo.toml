@@ -7,3 +7,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+moth-ui.workspace = true
+moth-wire.workspace = true
