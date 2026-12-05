@@ -312,6 +312,12 @@ mod tests {
             rt.on_send("text-replace", "well :shrug: ok"),
             Verdict::Replace("well ¯\\_(ツ)_/¯ ok".into())
         );
+        // The wire-surviving rule: `brb` is plain text Discord doesn't expand,
+        // so this is the rule that actually fires on-device.
+        assert_eq!(
+            rt.on_send("text-replace", "brb lunch"),
+            Verdict::Replace("be right back lunch".into())
+        );
         assert_eq!(rt.on_send("text-replace", "nothing here"), Verdict::Keep);
     }
 
