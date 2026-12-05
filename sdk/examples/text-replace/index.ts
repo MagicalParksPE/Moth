@@ -7,7 +7,14 @@ interface Rule {
   to: string;
 }
 
-const DEFAULT_RULES: Rule[] = [{ from: ":shrug:", to: "¯\\_(ツ)_/¯" }];
+// Note: standard emoji shortcodes like :shrug: are expanded to the emoji by
+// Discord's client *before* a message leaves the app, so a rule keyed on one
+// never matches on the wire. `brb` is plain text the client doesn't transform,
+// so it's the rule that actually fires on-device.
+const DEFAULT_RULES: Rule[] = [
+  { from: ":shrug:", to: "¯\\_(ツ)_/¯" },
+  { from: "brb", to: "be right back" },
+];
 
 export default definePlugin({
   onLoad() {

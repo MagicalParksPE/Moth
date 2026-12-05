@@ -33,7 +33,10 @@ var MothPlugin = (() => {
   }
 
   // examples/text-replace/index.ts
-  var DEFAULT_RULES = [{ from: ":shrug:", to: "\xAF\\_(\u30C4)_/\xAF" }];
+  var DEFAULT_RULES = [
+    { from: ":shrug:", to: "\xAF\\_(\u30C4)_/\xAF" },
+    { from: "brb", to: "be right back" }
+  ];
   var text_replace_default = definePlugin({
     onLoad() {
       moth.log.info("text-replace: loaded");

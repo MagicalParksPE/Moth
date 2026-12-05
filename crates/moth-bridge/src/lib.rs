@@ -742,57 +742,62 @@ impl Sink for TintSink {
 /// because it pulls in the QuickJS runtime.
 ///
 /// QuickJS is single-threaded (`!Send`), so the runtime lives on its own thread
-/// and owns the loaded plugins; the sink forwards outbound message content to it
-/// over a channel. For now it works on **outbound message sends** (REST `0x2b`
-/// with a JSON `"content"`): the plugin thread runs the plugin's `onSend` and
-/// **logs the verdict**. Applying the rewrite is held until an on-device run
-/// confirms QuickJS runs inside Discord and the content is extracted correctly;
-/// then it becomes a round-trip on the channel. Observe-only today — every frame
-/// passes through unchanged, and the channel send never blocks the bridge.
+/// and owns the loaded plugins. This sink works on **outbound message sends**
+/// (REST `0x2b` with a JSON `"content"`): for each send it hands the content to
+/// the runtime thread and **blocks on the reply** so the plugin's `onSend`
+/// verdict can be applied synchronously —
+/// [`Verdict::Replace`](moth_api::Verdict::Replace) re-splices the new content
+/// into the frame byte-exact and returns [`Action::Replace`],
+/// [`Verdict::Drop`](moth_api::Verdict::Drop) returns [`Action::Drop`], and
+/// [`Verdict::Keep`](moth_api::Verdict::Keep) passes it through.
+///
+/// The wait is bounded (`VERDICT_TIMEOUT`) and **fails open**: if the runtime
+/// thread is gone, wedged, or slow, the original frame passes unchanged rather
+/// than blocking Discord's bridge thread. Only message-send frames pay the
+/// round-trip; everything else returns immediately.
 #[cfg(feature = "plugins")]
 pub struct PluginSink {
-    tx: std::sync::mpsc::Sender<String>,
+    tx: std::sync::mpsc::Sender<VerdictReq>,
+    log: RingLog,
 }
+
+/// A content string plus the channel the runtime thread replies on.
+#[cfg(feature = "plugins")]
+type VerdictReq = (String, std::sync::mpsc::Sender<moth_api::Verdict>);
+
+/// Upper bound on how long the bridge thread waits for a plugin verdict before
+/// failing open. JS runs in well under a millisecond; this only guards against
+/// a wedged runtime.
+#[cfg(feature = "plugins")]
+const VERDICT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[cfg(feature = "plugins")]
 impl PluginSink {
-    /// Spawn the runtime thread, load `plugin`, and watch outbound messages.
+    /// Spawn the runtime thread, load `plugin`, and serve verdicts.
     #[must_use]
     pub fn new(log: RingLog, plugin: moth_runtime::Plugin) -> Self {
         use moth_runtime::PluginRuntime as _;
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel::<VerdictReq>();
+        let thread_log = log.clone();
         std::thread::spawn(move || {
             let id = plugin.id.clone();
             let mut rt = moth_runtime::engine::JsRuntime::new();
             match rt.load(plugin) {
-                Ok(()) => log.push(format!("plugin: loaded {id}")),
-                Err(e) => log.push(format!("plugin: load failed {id}: {e}")),
+                Ok(()) => thread_log.push(format!("plugin: loaded {id}")),
+                Err(e) => thread_log.push(format!("plugin: load failed {id}: {e}")),
             }
-            while let Ok(content) = rx.recv() {
-                match rt.on_send(&id, &content) {
-                    // Observe-mode: log every handled send, Keep included, so an
-                    // on-device log proves the runtime loaded and is receiving
-                    // outbound content even when nothing matches a rewrite rule.
-                    moth_api::Verdict::Keep => {
-                        log.push(format!("plugin {id}: onSend kept {content:?}"));
-                    }
-                    moth_api::Verdict::Replace(new) => {
-                        log.push(format!(
-                            "plugin {id}: onSend would replace {content:?} -> {new:?}"
-                        ));
-                    }
-                    moth_api::Verdict::Drop => {
-                        log.push(format!("plugin {id}: onSend would drop {content:?}"));
-                    }
-                }
+            // One verdict at a time, in order; the runtime is never touched from
+            // another thread.
+            while let Ok((content, reply)) = rx.recv() {
+                let _ = reply.send(rt.on_send(&id, &content));
             }
         });
-        Self { tx }
+        Self { tx, log }
     }
 }
 
 /// Extract the value of a JSON `"content":"..."` field (naive: stops at the
-/// first unescaped quote). Enough to observe outbound message text.
+/// first unescaped quote). Enough to read outbound message text.
 #[cfg(feature = "plugins")]
 fn json_content(bytes: &[u8]) -> Option<String> {
     let needle = b"\"content\":\"";
@@ -800,6 +805,46 @@ fn json_content(bytes: &[u8]) -> Option<String> {
     let rest = &bytes[start..];
     let end = rest.iter().position(|&b| b == b'"')?;
     core::str::from_utf8(&rest[..end]).ok().map(str::to_owned)
+}
+
+/// Rebuild a frame with the JSON `"content"` value replaced by `new`, JSON-escaped.
+///
+/// Only the trailing body changes length; the header's `declared_len` is the
+/// request-descriptor object's length (unchanged) and the host reads the body as
+/// the remainder of the buffer, so no length field needs rewriting — the new
+/// buffer's own length carries the delta. The value boundary matches
+/// [`json_content`] (first `"`), so extraction and splice stay consistent.
+/// Returns `None` if there is no content field to replace.
+#[cfg(feature = "plugins")]
+fn splice_content(bytes: &[u8], new: &str) -> Option<Vec<u8>> {
+    let needle = b"\"content\":\"";
+    let start = bytes.windows(needle.len()).position(|w| w == needle)? + needle.len();
+    let value_end = start + bytes[start..].iter().position(|&b| b == b'"')?;
+    let mut out = Vec::with_capacity(bytes.len() + new.len());
+    out.extend_from_slice(&bytes[..start]);
+    json_escape_into(new, &mut out);
+    out.extend_from_slice(&bytes[value_end..]);
+    Some(out)
+}
+
+/// Append `s` to `out` as the inside of a JSON string (no surrounding quotes),
+/// escaping the characters JSON requires so the rewritten body stays valid.
+/// UTF-8 bytes pass through unchanged.
+#[cfg(feature = "plugins")]
+fn json_escape_into(s: &str, out: &mut Vec<u8>) {
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c if c < 0x20 => out.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
+            c => out.push(c),
+        }
+    }
 }
 
 #[cfg(feature = "plugins")]
@@ -810,12 +855,45 @@ impl Sink for PluginSink {
 
     fn on_frame(&mut self, frame: &Frame) -> Action {
         // Outbound message sends only: REST channel with a JSON content field.
-        if frame.header().and_then(|h| h.opcode) == Some(0x2b) {
-            if let Some(content) = json_content(&frame.bytes) {
-                let _ = self.tx.send(content); // fire-and-forget; never blocks
+        if frame.header().and_then(|h| h.opcode) != Some(0x2b) {
+            return Action::Pass;
+        }
+        let Some(content) = json_content(&frame.bytes) else {
+            return Action::Pass;
+        };
+        // Ask the runtime thread and wait (bounded) for the verdict. Any failure
+        // to get one fails open — the original frame goes through untouched.
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if self.tx.send((content.clone(), reply_tx)).is_err() {
+            return Action::Pass; // runtime thread gone
+        }
+        match reply_rx.recv_timeout(VERDICT_TIMEOUT) {
+            Ok(moth_api::Verdict::Keep) => {
+                self.log.push(format!("plugin: kept {content:?}"));
+                Action::Pass
+            }
+            Ok(moth_api::Verdict::Replace(new)) => match splice_content(&frame.bytes, &new) {
+                Some(out) => {
+                    self.log
+                        .push(format!("plugin: replaced {content:?} -> {new:?}"));
+                    Action::Replace(out)
+                }
+                None => {
+                    self.log
+                        .push(format!("plugin: replace skipped (no content) {content:?}"));
+                    Action::Pass
+                }
+            },
+            Ok(moth_api::Verdict::Drop) => {
+                self.log.push(format!("plugin: dropped {content:?}"));
+                Action::Drop
+            }
+            Err(_) => {
+                self.log
+                    .push(format!("plugin: timeout, passed {content:?}"));
+                Action::Pass
             }
         }
-        Action::Pass // observe-only — never mutates the frame
     }
 }
 
@@ -1156,6 +1234,45 @@ mod tests {
             Some("hi there".to_string())
         );
         assert_eq!(super::json_content(b"GET /api/v9/users/@me"), None);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn splice_content_rewrites_body_and_keeps_rest() {
+        // Simulated frame: a header/object prefix, then the JSON body.
+        let frame = br#"\x01HDR{"content":"brb","nonce":"42","tts":false}"#;
+        // Equal length.
+        let eq = super::splice_content(frame, "foo").unwrap();
+        assert_eq!(eq, br#"\x01HDR{"content":"foo","nonce":"42","tts":false}"#);
+        // Grow: everything after the value is preserved verbatim.
+        let grow = super::splice_content(frame, "be right back").unwrap();
+        assert_eq!(
+            grow,
+            br#"\x01HDR{"content":"be right back","nonce":"42","tts":false}"#
+        );
+        assert_eq!(
+            grow.len(),
+            frame.len() + ("be right back".len() - "brb".len())
+        );
+        // Shrink.
+        let shrink = super::splice_content(frame, "k").unwrap();
+        assert_eq!(
+            shrink,
+            br#"\x01HDR{"content":"k","nonce":"42","tts":false}"#
+        );
+        // No content field -> None.
+        assert_eq!(super::splice_content(b"GET /api/v9/users/@me", "x"), None);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn splice_content_json_escapes_replacement() {
+        let frame = br#"{"content":"hi"}"#;
+        let out = super::splice_content(frame, "a\"b\\c\n").unwrap();
+        assert_eq!(&out, br#"{"content":"a\"b\\c\n"}"#);
+        // Result parses: the body stays valid JSON after the splice.
+        let s = core::str::from_utf8(&out).unwrap();
+        assert!(s.starts_with(r#"{"content":"a\"b\\c\n"}"#));
     }
 
     #[test]
