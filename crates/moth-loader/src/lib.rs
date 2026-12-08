@@ -69,11 +69,12 @@ pub fn boot() {
     // live view traffic before Moth emits its own UI.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::BatchRoundtrip::new(log.clone())));
-    // M5 toggle recon: log only the changed range of each settings-proto write
-    // (op 0x16), so the field a native toggle flips can be read and pinned from
-    // an on-device capture (toggle one switch off→on→off in Settings).
+    // M5 toggle recon: a toggle tap persists via a REST PATCH to
+    // /users/@me/settings-proto/<n> (op 0x2b) with a tiny proto-delta body. Log
+    // that body so the field a native toggle flips can be pinned from an
+    // on-device capture (toggle one switch off->on->off in Settings).
     #[cfg(feature = "bridge")]
-    moth_bridge::install_sink(Box::new(moth_bridge::SettingsDiffProbe::new(
+    moth_bridge::install_sink(Box::new(moth_bridge::SettingsPatchProbe::new(
         log.clone(),
         64,
     )));
