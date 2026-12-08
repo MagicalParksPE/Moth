@@ -11,9 +11,9 @@ until frames are observed on-device.
 | M2 | See the bridge | UI-op batches + host calls decoded live both ways | locator wired (recon/locate/bridge CI dylibs + staged runbook); on-device swap pending |
 | M3 | Host map | Resolve events/methods by name on the running build | `moth-host` table ready; discovery pending |
 | M4 | First real effect | A visible, reversible change driven through a sink | `moth-bridge` sink chain ready |
-| M5 | Native settings UI | Moth settings render as native UI, no JS injection | `moth-ui`/`moth-settings` sketched |
-| M6 | Plugin runtime + API | A sandboxed plugin toggled in settings changes behaviour; grants enforced | api + TS SDK + sample ready; QuickJS engine pending |
-| M7 | Themes, catalog, delivery | Patch, install, add plugin/theme, recover from a bad build | `moth-themes` sketched; patcher IPA/zip pending |
+| M5 | Native settings UI | Moth settings render as native UI, no JS injection | tint + read-only surface + live toggle (hijack) done; native section in recon — see `settings-ui.md` |
+| M6 | Plugin runtime + API | A sandboxed plugin toggled in settings changes behaviour; grants enforced | done — QuickJS runtime applies rewrites on-device |
+| M7 | Themes, catalog, delivery | Patch, install, add plugin/theme, recover from a bad build | delivery (IPA), disk plugins, SDK, themes, catalog backend done |
 
 Cross-cutting from day one: **resilience** (signature scanning, startup
 number-discovery, a plugins-off safe mode, a clear "newer build than Moth
