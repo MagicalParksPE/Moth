@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use moth_patcher::gate;
+use moth_patcher::{gate, pkg};
 
 const DEFAULT_DYLIB_NAME: &str = "@executable_path/Frameworks/libmoth.dylib";
 const DEFAULT_EXECUTABLE: &str = "Discord";
@@ -29,6 +29,7 @@ struct Args {
     dylib_name: String,
     dylib_file: Option<PathBuf>,
     skip_gate: bool,
+    out: Option<PathBuf>,
     in_place: bool,
     dry_run: bool,
 }
@@ -47,6 +48,7 @@ fn usage() -> ! {
            --dylib-name <s>    weak dylib install name [default: {DEFAULT_DYLIB_NAME}]\n  \
            --dylib-file <f>    built libmoth.dylib to place in <app>/Frameworks/ (needs --app)\n  \
            --skip-gate         don't patch the access gate (for an account that already has access)\n  \
+           --out <file.ipa>    package the patched <app> into an unsigned .ipa (implies --in-place)\n  \
            --in-place          overwrite the binaries (default: write <path>.patched)\n  \
            --dry-run           report what would change, write nothing\n  \
            -h, --help          this help"
@@ -63,6 +65,7 @@ fn parse_args() -> Args {
         dylib_name: DEFAULT_DYLIB_NAME.to_string(),
         dylib_file: None,
         skip_gate: false,
+        out: None,
         in_place: false,
         dry_run: false,
     };
@@ -77,6 +80,7 @@ fn parse_args() -> Args {
             "--dylib-name" => a.dylib_name = val(),
             "--dylib-file" => a.dylib_file = Some(PathBuf::from(val())),
             "--skip-gate" => a.skip_gate = true,
+            "--out" => a.out = Some(PathBuf::from(val())),
             "--in-place" => a.in_place = true,
             "--dry-run" => a.dry_run = true,
             "-h" | "--help" => usage(),
@@ -119,7 +123,11 @@ fn output_path(src: &Path, in_place: bool) -> PathBuf {
 }
 
 fn main() -> Result<()> {
-    let args = parse_args();
+    let mut args = parse_args();
+    // Packaging zips the app bundle, so the patched binaries must live inside it.
+    if args.out.is_some() {
+        args.in_place = true;
+    }
     let (exe_path, fat_path) = resolve_paths(&args)?;
 
     println!("moth-patcher: build {}", args.build);
@@ -178,6 +186,9 @@ fn main() -> Result<()> {
                 df.display()
             );
         }
+        if let Some(out) = &args.out {
+            println!("[+] would package <app> -> {}", out.display());
+        }
         println!("\nDry run complete. No files written.");
         return Ok(());
     }
@@ -221,13 +232,37 @@ fn main() -> Result<()> {
                   overwrite in the bundle.)"
         );
     }
-    println!(
-        "\nTo finish (needs your signing identity — not done here):\n  \
-         1. ensure <app>/Frameworks/libmoth.dylib is present (use --dylib-file --in-place)\n  \
-         2. codesign the dylib and the app, or hand the .app to Sideloadly / AltStore\n  \
-         3. zip Payload/ into an .ipa with symlinks preserved:\n     \
-              (cd <staging> && zip -yr Moth.ipa Payload)\n  \
-         4. sideload it"
-    );
+
+    // 4. Package the patched bundle into an unsigned .ipa (symlinks + perms
+    //    preserved), ready to hand to a sideload installer that re-signs.
+    if let Some(out) = &args.out {
+        let app = args
+            .app
+            .as_ref()
+            .context("--out needs --app (the bundle to package)")?;
+        let stats = pkg::package_app(app, out)
+            .with_context(|| format!("packaging {} into {}", app.display(), out.display()))?;
+        println!(
+            "\nPackaged {} ({} files, {} symlinks, {} dirs, {:.1} MiB) -> {}",
+            app.display(),
+            stats.files,
+            stats.symlinks,
+            stats.dirs,
+            stats.bytes as f64 / (1024.0 * 1024.0),
+            out.display()
+        );
+        println!(
+            "\nThe .ipa is UNSIGNED. To install:\n  \
+             - hand it to Sideloadly / AltStore (they re-sign on install), or\n  \
+             - re-sign it yourself with your identity, then sideload."
+        );
+    } else {
+        println!(
+            "\nTo finish (needs your signing identity — not done here):\n  \
+             1. place the built libmoth.dylib in <app>/Frameworks/ (--dylib-file --in-place)\n  \
+             2. re-run with --out Moth.ipa to produce an unsigned .ipa, or zip Payload/ yourself\n  \
+             3. hand the .ipa to Sideloadly / AltStore (they re-sign on install)"
+        );
+    }
     Ok(())
 }

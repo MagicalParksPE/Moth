@@ -47,6 +47,8 @@ moth-runtime = { path = "crates/moth-runtime" }
 thiserror = "2"
 log = "0.4"
 anyhow = "1"
+# Host-side packaging only (the moth-patcher tool), never the injected dylib.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"
