@@ -888,6 +888,80 @@ impl Sink for SettingsPatchProbe {
     }
 }
 
+/// Make a hijacked Settings toggle drive Moth's plugin kill-switch (M5). A
+/// boolean toggle persists via `PATCH /users/@me/settings-proto/<n>` (op `0x2b`)
+/// with a tiny proto-delta body; this matches the *specific* relabeled toggle by
+/// the pinned body signature for its on and off states (captured with
+/// [`SettingsPatchProbe`]) and calls `set_enabled` to flip the kill-switch. The
+/// frame still passes, so the hijacked setting also flips — pick an innocuous one
+/// to relabel.
+///
+/// **Inert until pinned**: with both signatures empty it never fires, so it can
+/// never act on a guessed or unrelated setting. The matched state (on/off) comes
+/// from which signature matches, not from parsing the proto.
+pub struct PluginToggleSink {
+    log: RingLog,
+    on_sig: Vec<u8>,
+    off_sig: Vec<u8>,
+    set_enabled: Box<dyn Fn(bool) + Send>,
+}
+
+impl PluginToggleSink {
+    #[must_use]
+    pub fn new(
+        log: RingLog,
+        on_sig: Vec<u8>,
+        off_sig: Vec<u8>,
+        set_enabled: Box<dyn Fn(bool) + Send>,
+    ) -> Self {
+        Self {
+            log,
+            on_sig,
+            off_sig,
+            set_enabled,
+        }
+    }
+
+    fn inert(&self) -> bool {
+        self.on_sig.is_empty() && self.off_sig.is_empty()
+    }
+}
+
+impl Sink for PluginToggleSink {
+    fn name(&self) -> &str {
+        "plugin-toggle"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.inert() || frame.header().and_then(|h| h.opcode) != Some(0x2b) {
+            return Action::Pass;
+        }
+        let Some(header) = frame.header() else {
+            return Action::Pass;
+        };
+        let payload = frame.payload();
+        if !contains_bytes(payload, b"/settings-proto/") {
+            return Action::Pass;
+        }
+        let body = payload.get(header.declared_len as usize..).unwrap_or(&[]);
+        let enabled = if !self.on_sig.is_empty() && contains_bytes(body, &self.on_sig) {
+            Some(true)
+        } else if !self.off_sig.is_empty() && contains_bytes(body, &self.off_sig) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(enabled) = enabled {
+            (self.set_enabled)(enabled);
+            self.log.push(format!(
+                "plugin-toggle: plugins {}",
+                if enabled { "enabled" } else { "disabled" }
+            ));
+        }
+        Action::Pass
+    }
+}
+
 /// Node property key observed to carry a node's visible text value (e.g.
 /// `"All good"`, `"Block"`). Phoenix has no `text` node kind — text is a string
 /// prop on a `view`.
@@ -1529,25 +1603,76 @@ mod tests {
         assert_eq!(props[1].1, Tlv::I64(0xff10_1010), "unlisted color kept");
     }
 
+    fn frame_2b(descriptor: &[u8], body: &[u8]) -> Frame {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // tag=1 guest->host
+        bytes.extend_from_slice(&0x2bu16.to_le_bytes()); // opcode
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // id
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // seq
+        bytes.extend_from_slice(&(descriptor.len() as u32).to_le_bytes()); // declared_len
+        bytes.extend_from_slice(descriptor);
+        bytes.extend_from_slice(body);
+        Frame {
+            direction: Direction::GuestToHost,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn plugin_toggle_flips_switch_on_matching_proto_body() {
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(None::<bool>));
+        let s = state.clone();
+        let mut t = PluginToggleSink::new(
+            RingLog::new(4),
+            b"FIELD9=on".to_vec(),
+            b"FIELD9=off".to_vec(),
+            Box::new(move |enabled| *s.lock().unwrap() = Some(enabled)),
+        );
+        // The hijacked toggle's ON write → plugins enabled.
+        t.on_frame(&frame_2b(
+            b"PATCH /users/@me/settings-proto/1",
+            b"..FIELD9=on..",
+        ));
+        assert_eq!(*state.lock().unwrap(), Some(true));
+        // Its OFF write → disabled.
+        t.on_frame(&frame_2b(
+            b"PATCH /users/@me/settings-proto/1",
+            b"..FIELD9=off..",
+        ));
+        assert_eq!(*state.lock().unwrap(), Some(false));
+        // A different setting's write → no change.
+        *state.lock().unwrap() = None;
+        t.on_frame(&frame_2b(
+            b"PATCH /users/@me/settings-proto/1",
+            b"..OTHER=on..",
+        ));
+        assert_eq!(*state.lock().unwrap(), None);
+        // A non-settings REST call → no change.
+        t.on_frame(&frame_2b(b"POST /channels/1/messages", b"..FIELD9=on.."));
+        assert_eq!(*state.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn plugin_toggle_inert_when_unpinned() {
+        use std::sync::{Arc, Mutex};
+        let fired = Arc::new(Mutex::new(false));
+        let f = fired.clone();
+        let mut t = PluginToggleSink::new(
+            RingLog::new(4),
+            Vec::new(),
+            Vec::new(),
+            Box::new(move |_| *f.lock().unwrap() = true),
+        );
+        t.on_frame(&frame_2b(
+            b"PATCH /users/@me/settings-proto/1",
+            b"..anything..",
+        ));
+        assert!(!*fired.lock().unwrap(), "inert sink must never fire");
+    }
+
     #[test]
     fn settings_patch_probe_logs_only_settings_proto_bodies() {
-        // Build a GuestToHost op-0x2b frame: 16-byte header (declared_len = the
-        // descriptor length), then descriptor bytes containing the URL, then the
-        // small body (the proto delta).
-        fn frame_2b(descriptor: &[u8], body: &[u8]) -> Frame {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&1u16.to_le_bytes()); // tag=1 guest->host
-            bytes.extend_from_slice(&0x2bu16.to_le_bytes()); // opcode
-            bytes.extend_from_slice(&0u32.to_le_bytes()); // id
-            bytes.extend_from_slice(&1u32.to_le_bytes()); // seq
-            bytes.extend_from_slice(&(descriptor.len() as u32).to_le_bytes()); // declared_len
-            bytes.extend_from_slice(descriptor);
-            bytes.extend_from_slice(body);
-            Frame {
-                direction: Direction::GuestToHost,
-                bytes,
-            }
-        }
         let log = RingLog::new(8);
         let mut p = SettingsPatchProbe::new(log.clone(), 16);
         // A settings-proto PATCH → body logged.
