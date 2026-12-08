@@ -7,6 +7,9 @@
 
 use moth_bridge::{BufferSink, FrameLogger, RingLog};
 
+#[cfg(feature = "plugins")]
+mod plugins;
+
 /// Boot sequence. Installs the bridge sinks (a shared capture buffer + the
 /// frame logger). In a `recon` build on iOS it then scans the Phoenix image and
 /// starts the localhost log viewer. Platform-independent and test-callable.
@@ -84,16 +87,29 @@ pub fn boot() {
             format!("{SETTINGS_ANCHOR} · Moth: plugins {state}"),
         )));
     }
-    // M6: run the real sample plugin against live traffic, if enabled. Toggle
-    // (until the settings UI lands): the plugin is on unless a file named
-    // `moth-plugins-off.txt` exists in the app's Documents — the user's manual
-    // enable/disable switch. The plugin runs on its own thread (QuickJS).
+    // M6/M7: run plugins against live traffic, if enabled. Plugins are loaded
+    // from disk (Documents/moth/plugins/<id>/) so they can be added without a
+    // rebuild; if none are present, the built-in sample runs as a default. The
+    // whole set is gated by `moth-plugins-off.txt` (the user's manual switch
+    // until the settings toggle lands). Each plugin runs on its own QuickJS
+    // thread.
     #[cfg(feature = "plugins")]
     if plugins_enabled() {
-        moth_bridge::install_sink(Box::new(moth_bridge::PluginSink::new(
-            log.clone(),
-            sample_plugin(),
-        )));
+        let report = plugins::load_plugins_from(&plugins_dir());
+        for note in &report.errors {
+            log.push(format!("plugins: {note}"));
+        }
+        let to_run = if report.loaded.is_empty() {
+            log.push("plugins: none on disk — running the built-in sample");
+            vec![sample_plugin()]
+        } else {
+            log.push(format!("plugins: loaded {} from disk", report.loaded.len()));
+            report.loaded
+        };
+        for p in to_run {
+            log.push(format!("plugins: starting {} ({})", p.id, p.version));
+            moth_bridge::install_sink(Box::new(moth_bridge::PluginSink::new(log.clone(), p)));
+        }
     } else {
         log.push("plugins: disabled (moth-plugins-off.txt present)");
     }
@@ -137,6 +153,14 @@ fn plugins_enabled() -> bool {
         }
         Err(_) => true,
     }
+}
+
+/// Where user plugins live: `Documents/moth/plugins/`. Empty/absent is fine —
+/// the built-in sample runs as a default.
+#[cfg(feature = "plugins")]
+fn plugins_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!("{home}/Documents/moth/plugins"))
 }
 
 /// iOS launch hook (manual symbol). Prefer the auto-run [`moth_ctor`] below;

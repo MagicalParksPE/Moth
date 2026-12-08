@@ -59,6 +59,26 @@ impl Capability {
         }
     }
 
+    /// Parse a capability from its stable [`id`](Self::id) (as it appears in a
+    /// plugin manifest). The inverse of `id`; unknown ids return `None`.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "gateway" => Self::Gateway,
+            "stores" => Self::Stores,
+            "rewrite" => Self::Rewrite,
+            "messages" => Self::Messages,
+            "discord-read" => Self::DiscordRead,
+            "discord-write" => Self::DiscordWrite,
+            "http" => Self::Http,
+            "ui" => Self::Ui,
+            "storage" => Self::Storage,
+            "commands" => Self::Commands,
+            "appearance" => Self::Appearance,
+            _ => return None,
+        })
+    }
+
     /// Human sentence for the consent screen.
     #[must_use]
     pub fn describe(self) -> &'static str {
@@ -168,5 +188,25 @@ mod tests {
     #[test]
     fn capability_ids_are_stable() {
         assert_eq!(Capability::DiscordWrite.id(), "discord-write");
+    }
+
+    #[test]
+    fn from_id_round_trips_every_capability() {
+        for c in [
+            Capability::Gateway,
+            Capability::Stores,
+            Capability::Rewrite,
+            Capability::Messages,
+            Capability::DiscordRead,
+            Capability::DiscordWrite,
+            Capability::Http,
+            Capability::Ui,
+            Capability::Storage,
+            Capability::Commands,
+            Capability::Appearance,
+        ] {
+            assert_eq!(Capability::from_id(c.id()), Some(c));
+        }
+        assert_eq!(Capability::from_id("nope"), None);
     }
 }
