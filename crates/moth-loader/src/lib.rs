@@ -220,14 +220,17 @@ fn themes_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{home}/Documents/moth/themes"))
 }
 
-/// Proto-delta body signatures of the relabeled toggle's ON and OFF settings
-/// writes, to be pinned from a `SettingsPatchProbe` capture
-/// (`settings-patch: body …`). Empty keeps the toggle inert — it then never
-/// acts on a guessed or unrelated setting.
+/// Proto-delta body signatures of the hijacked toggle's ON and OFF settings
+/// writes, pinned from a `SettingsPatchProbe` capture. The chosen toggle maps to
+/// settings-proto path 11.3.1 (`5a .. 1a .. 08 01`): toggling it ON writes
+/// `{"settings":"WgQaAggB"}` (field set true) and OFF writes
+/// `{"settings":"WgIaAA=="}` (field cleared). The quotes anchor each as a
+/// complete base64 value, so a full-proto sync can't substring-match. Empty
+/// would keep the toggle inert; retune these if the dedicated toggle changes.
 #[cfg(feature = "bridge")]
-const TOGGLE_ON_SIG: &[u8] = &[];
+const TOGGLE_ON_SIG: &[u8] = b"\"WgQaAggB\"";
 #[cfg(feature = "bridge")]
-const TOGGLE_OFF_SIG: &[u8] = &[];
+const TOGGLE_OFF_SIG: &[u8] = b"\"WgIaAA==\"";
 
 /// Flip the plugin kill-switch to match `enabled`: enabling removes
 /// `moth-plugins-off.txt`, disabling writes it. Mirrors [`plugins_enabled`].
