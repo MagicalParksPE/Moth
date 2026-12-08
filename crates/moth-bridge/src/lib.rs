@@ -738,6 +738,84 @@ impl Sink for TintSink {
     }
 }
 
+/// Apply colour **remaps** to UI-op batches (M7 themes): wherever a prop's `i64`
+/// colour value matches a remap's `from` (packed ARGB), rewrite it to `to`. Any
+/// colour prop is covered (not just key 90), but only values explicitly listed
+/// in the theme are touched, so it is opt-in and safe. Re-encodes byte-exact via
+/// `moth-ui`. This is the applied form of a theme — the colour map comes from a
+/// theme on disk; `TintSink` is the one-colour demo this generalises.
+pub struct ThemeSink {
+    log: RingLog,
+    /// `from` ARGB -> `to` ARGB.
+    remaps: std::collections::HashMap<u32, u32>,
+    total: u32,
+}
+
+impl ThemeSink {
+    #[must_use]
+    pub fn new(log: RingLog, remaps: &[(u32, u32)]) -> Self {
+        Self {
+            log,
+            remaps: remaps.iter().copied().collect(),
+            total: 0,
+        }
+    }
+
+    fn remap_props(&self, props: &mut [(u16, moth_wire::tlv::Tlv)], changed: &mut u32) {
+        for (_key, val) in props.iter_mut() {
+            if let moth_wire::tlv::Tlv::I64(c) = val {
+                // Only the low 32 bits carry the ARGB colour.
+                if let Ok(argb) = u32::try_from(*c as u64 & 0xFFFF_FFFF) {
+                    if let Some(&to) = self.remaps.get(&argb) {
+                        *val = moth_wire::tlv::Tlv::I64(i64::from(to));
+                        *changed += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Sink for ThemeSink {
+    fn name(&self) -> &str {
+        "theme"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.remaps.is_empty() || frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(mut batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass;
+        }
+        let mut changed = 0u32;
+        for op in &mut batch.ops {
+            match op {
+                moth_ui::batch::Op::CreateNode { props, .. }
+                | moth_ui::batch::Op::SetNode { props, .. } => {
+                    self.remap_props(props, &mut changed)
+                }
+                moth_ui::batch::Op::SetNodeObject {
+                    value: moth_wire::tlv::Tlv::Object(fields),
+                    ..
+                } => self.remap_props(fields, &mut changed),
+                _ => {}
+            }
+        }
+        if changed == 0 {
+            return Action::Pass;
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        self.total += changed;
+        self.log
+            .push(format!("theme: remapped {changed} (total {})", self.total));
+        Action::Replace(out)
+    }
+}
+
 /// Node property key observed to carry a node's visible text value (e.g.
 /// `"All good"`, `"Block"`). Phoenix has no `text` node kind — text is a string
 /// prop on a `view`.
@@ -1349,6 +1427,50 @@ mod tests {
             "other calls pass"
         );
         assert!(log.snapshot().iter().any(|l| l.contains("DROP op=0x2b")));
+    }
+
+    #[test]
+    fn theme_remaps_only_listed_colors() {
+        use moth_wire::tlv::Tlv;
+        // Two color props: one listed in the theme (remapped), one not (kept).
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[moth_ui::batch::Op::SetNode {
+                node: 7,
+                props: vec![
+                    (PROP_BG_COLOR, Tlv::I64(0xff58_65f2)), // blurple -> remapped
+                    (90, Tlv::I64(0xff10_1010)),            // not in theme -> kept
+                ],
+            }]),
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(ThemeSink::new(
+            RingLog::new(4),
+            &[(0xff58_65f2, 0xff8a_2be2)],
+        )));
+        let out = c.run(frame).expect("not dropped");
+        let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
+            panic!();
+        };
+        assert_eq!(props[0].1, Tlv::I64(0xff8a_2be2), "listed color remapped");
+        assert_eq!(props[1].1, Tlv::I64(0xff10_1010), "unlisted color kept");
+    }
+
+    #[test]
+    fn theme_empty_remaps_passes_through() {
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[moth_ui::batch::Op::SetNode {
+                node: 7,
+                props: vec![(PROP_BG_COLOR, moth_wire::tlv::Tlv::I64(0xff58_65f2))],
+            }]),
+        };
+        let original = frame.bytes.clone();
+        let mut c = SinkChain::new();
+        c.install(Box::new(ThemeSink::new(RingLog::new(4), &[])));
+        let out = c.run(frame).expect("not dropped");
+        assert_eq!(out.bytes, original);
     }
 
     #[test]
