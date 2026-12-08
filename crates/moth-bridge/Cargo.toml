@@ -19,6 +19,11 @@ plugins = ["dep:moth-runtime", "dep:moth-api", "moth-runtime/engine"]
 # cross-compiles to aarch64-apple-ios (rquickjs-sys ships no prebuilt iOS
 # bindings). Used by the iOS build; needs libclang on the builder.
 plugins-bindgen = ["plugins", "moth-runtime/engine-bindgen"]
+# Native-settings interactivity: the Objective-C / UIKit layer that observes
+# taps and reads the hit view's accessibilityIdentifier, routed through the
+# clean-room `moth-tap` registry. Device-only (pulls `objc2`); off in host CI,
+# compiled only by the iOS builds. See docs/settings-ui.md.
+uikit = ["dep:moth-tap", "dep:objc2", "dep:objc2-core-foundation"]
 
 [dependencies]
 moth-wire.workspace = true
@@ -27,3 +32,6 @@ log.workspace = true
 moth-locate = { workspace = true, optional = true }
 moth-runtime = { workspace = true, optional = true }
 moth-api = { workspace = true, optional = true }
+moth-tap = { workspace = true, optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-core-foundation = { version = "0.3", optional = true, features = ["CFCGTypes"] }

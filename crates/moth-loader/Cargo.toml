@@ -31,6 +31,11 @@ plugins = ["bridge", "moth-bridge/plugins", "dep:moth-runtime", "dep:moth-api", 
 # cross-compiles to aarch64-apple-ios. This is the feature the iOS CI build
 # uses; it requires libclang (present on the macOS runner via Xcode).
 plugins-bindgen = ["plugins", "moth-bridge/plugins-bindgen"]
+# Native-settings interactivity: the UIKit tap observer (Objective-C via objc2).
+# Device-only; combine with `plugins-bindgen` for the on-device dylib. Kept out
+# of the default `bridge`/`plugins` chain so an objc2 build issue can't block the
+# other artifacts. See docs/settings-ui.md.
+uikit = ["bridge", "moth-bridge/uikit"]
 
 [dependencies]
 moth-bridge.workspace = true

@@ -148,6 +148,26 @@ jobs:
           name: libmoth-plugins-dylib-${{ github.sha }}
           path: artifact-plugins/libmoth-plugins.dylib
           if-no-files-found: ignore
+      # --features plugins-bindgen,uikit: plugins + the UIKit tap observer
+      # (Objective-C via objc2). This is the build that compiles the device-only
+      # `uikit` module for iOS — the first real compile of that objc2 code — and
+      # the dylib to run on-device for native-settings recon. Kept as its own
+      # artifact so an objc2 build issue never blocks the plugins dylib above.
+      - name: Build + collect plugins+uikit dylib (best-effort)
+        continue-on-error: true
+        env:
+          LIBCLANG_PATH: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib
+        run: |
+          cargo build -p moth-loader --release --target aarch64-apple-ios --features plugins-bindgen,uikit
+          mkdir -p artifact-uikit
+          cp target/aarch64-apple-ios/release/libmoth.dylib artifact-uikit/libmoth-plugins-uikit.dylib
+      - name: Upload plugins+uikit dylib
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmoth-plugins-uikit-dylib-${{ github.sha }}
+          path: artifact-uikit/libmoth-plugins-uikit.dylib
+          if-no-files-found: ignore
 
   sdk:
     name: plugin SDK (typecheck • bundle)

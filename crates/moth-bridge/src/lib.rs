@@ -1466,6 +1466,9 @@ impl Sink for PluginSink {
 #[cfg(all(target_os = "ios", feature = "ios-bridge"))]
 pub mod ios;
 
+#[cfg(all(target_os = "ios", feature = "uikit"))]
+pub mod uikit;
+
 #[cfg(test)]
 mod tests {
     use super::*;
