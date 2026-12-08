@@ -7,6 +7,35 @@
   mod leftovers** (clean). `__TEXT` size 0x5464000; 114 load commands; 94 linked
   dylibs. Use this for diffs and on-device bring-up.
 
+## Newer build seen — 358.0 / 126234 (not yet covered)
+
+A later **358.0** with `CFBundleVersion` **126234** (TestFlight) — a newer binary
+behind the same `358.0` marketing string as the 125070 clean base. Decrypted
+(`LC_ENCRYPTION_INFO_64` **cryptid 0**), arm64, min iOS **16.0**, 114 load
+commands, 94 linked dylibs. Segment layout shifted vs 125070:
+
+- `__TEXT` vmsize **0x54e8000** (was 0x5464000)
+- `__DATA_CONST` @ 0x54e8000 (0x4fc000), `__DATA` @ 0x59e4000, `__RODATA` @
+  0x5a94000, `__LINKEDIT` @ 0x6038000.
+
+**Our boxing locator does not match this build as-is.** `moth-locate::locate`
+reports *boxing signature matched 0 times* on 126234 (vs exactly once on 357.0
+and 358.0/125070). The routine is **not gone**: the distinctive structural core
+of `BOX_SIG` —
+
+```
+00 03 80 52  ?? ?? ?? ??  e0 01 00 b4  e0 83 c0 3c  00 00 80 3d  e8 0f 40 f9  08 08 00 f9
+```
+
+— is still present (**4 candidate sites**: 0xe42ff8, 0xee2164, 0x1dee5fc,
+0x1df9778), but the bytes `BOX_SIG` anchors on *around* that core (its head and
+tail) changed, so the full pattern no longer resolves. Covering 126234 means
+re-anchoring the signature for this build (disassemble the candidate sites, find
+the one that publishes the vtable, rebuild the pattern around the new
+surroundings) — exactly the "re-derive per build" discipline below. Not yet
+done; on-device bring-up (M2–M6) runs on the **125070** base, which still
+locates cleanly, so this does not block current work.
+
 ## Previously analysed
 
 - **357.0** — `CFBundleVersion` 124398 (short version string `357.0_1.12.2`).
