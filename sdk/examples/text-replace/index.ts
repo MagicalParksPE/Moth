@@ -17,6 +17,14 @@ const DEFAULT_RULES: Rule[] = [
 ];
 
 export default definePlugin({
+  manifest: {
+    id: "text-replace",
+    name: "Text Replace",
+    version: "0.1.0",
+    author: "moth",
+    grants: ["messages"],
+  },
+
   onLoad() {
     moth.log.info("text-replace: loaded");
   },

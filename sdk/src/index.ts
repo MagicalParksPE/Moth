@@ -13,9 +13,25 @@ import type {
   Verdict,
 } from "../moth";
 
+/** Identity and requested capabilities. Emitted to the plugin's `manifest`
+ * file at build time; the host reads grants from that file (never from this
+ * code at runtime), so these are the capabilities the plugin *requests* and the
+ * user approves on install. */
+export interface PluginManifest {
+  /** Stable id; also the install folder name. */
+  id: string;
+  name?: string;
+  version?: string;
+  author?: string;
+  /** Capabilities the plugin needs. The user sees these as the permission list. */
+  grants: Capability[];
+}
+
 /** Hooks a plugin may implement. Each is only invoked if the manifest grants
  * the matching capability; declaring a hook without its grant is a no-op. */
 export interface PluginDefinition {
+  /** Identity + requested capabilities (emitted to the `manifest` file). */
+  manifest: PluginManifest;
   /** Called once when the plugin is enabled. */
   onLoad?(): void | Promise<void>;
   /** Called when the plugin is disabled/unloaded. Tear down here. */
