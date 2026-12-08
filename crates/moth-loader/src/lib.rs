@@ -10,6 +10,12 @@ use moth_bridge::{BufferSink, FrameLogger, RingLog};
 /// Boot sequence. Installs the bridge sinks (a shared capture buffer + the
 /// frame logger). In a `recon` build on iOS it then scans the Phoenix image and
 /// starts the localhost log viewer. Platform-independent and test-callable.
+/// Visible settings-row value Moth relabels to show its status (read-only M5
+/// surface). Pinned from an on-device UI probe (the Account Standing row's
+/// value); retune from the probe's `ui: set … 499=…` lines if it drifts.
+#[cfg(feature = "bridge")]
+const SETTINGS_ANCHOR: &str = "All good";
+
 pub fn boot() {
     let log = RingLog::new(4000);
     moth_bridge::install_sink(Box::new(BufferSink::new(log.clone())));
@@ -62,6 +68,22 @@ pub fn boot() {
     // the Moth tint through the UI-op encoder. Visible and reversible.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::TintSink::new(log.clone())));
+    // M5 settings page (read-only first): relabel one existing settings row to a
+    // live Moth status line, reusing the same node-modify path as the tint. The
+    // anchor is a visible row value pinned from an on-device UI probe; retune it
+    // from the probe's `ui: set … 499=…` lines if the row moves. No taps yet.
+    #[cfg(feature = "bridge")]
+    {
+        #[cfg(feature = "plugins")]
+        let state = if plugins_enabled() { "on" } else { "off" };
+        #[cfg(not(feature = "plugins"))]
+        let state = "on";
+        moth_bridge::install_sink(Box::new(moth_bridge::SettingsLabelSink::new(
+            log.clone(),
+            SETTINGS_ANCHOR.to_owned(),
+            format!("{SETTINGS_ANCHOR} · Moth: plugins {state}"),
+        )));
+    }
     // M6: run the real sample plugin against live traffic, if enabled. Toggle
     // (until the settings UI lands): the plugin is on unless a file named
     // `moth-plugins-off.txt` exists in the app's Documents — the user's manual
