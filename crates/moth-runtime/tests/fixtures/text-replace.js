@@ -19,9 +19,9 @@ var MothPlugin = (() => {
   var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
   // examples/text-replace/index.ts
-  var text_replace_exports = {};
-  __export(text_replace_exports, {
-    default: () => text_replace_default
+  var index_exports = {};
+  __export(index_exports, {
+    default: () => index_default
   });
 
   // src/index.ts
@@ -37,7 +37,14 @@ var MothPlugin = (() => {
     { from: ":shrug:", to: "\xAF\\_(\u30C4)_/\xAF" },
     { from: "brb", to: "be right back" }
   ];
-  var text_replace_default = definePlugin({
+  var index_default = definePlugin({
+    manifest: {
+      id: "text-replace",
+      name: "Text Replace",
+      version: "0.1.0",
+      author: "moth",
+      grants: ["messages"]
+    },
     onLoad() {
       moth.log.info("text-replace: loaded");
     },
@@ -52,5 +59,5 @@ var MothPlugin = (() => {
       }
     }
   });
-  return __toCommonJS(text_replace_exports);
+  return __toCommonJS(index_exports);
 })();

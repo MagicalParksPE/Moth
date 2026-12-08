@@ -45,3 +45,13 @@ are the stable strings from `moth-api` (`gateway`, `stores`, `rewrite`,
 
 Only install plugins whose `grants` you are comfortable with — treat the
 manifest as the permission prompt.
+
+## Authoring
+
+Write the plugin in TypeScript against the SDK (`sdk/`), declaring its identity
+and requested capabilities in `definePlugin({ manifest: { id, grants, … }, … })`.
+`sdk/build.mjs` bundles each example into a ready-to-install folder
+`dist/<id>/{plugin.js, manifest}` — the `manifest` is generated from the
+declared `manifest.grants`, so the folder drops straight into
+`Documents/moth/plugins/`.
+
