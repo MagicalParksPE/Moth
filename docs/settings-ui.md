@@ -75,18 +75,22 @@ The identifier string is the glue between "the view Moth drew via the wire" and
   verbatim on the wire. The wire *does* carry node string-ids on **key 9**
   (`main-app`, `main-screen`), the strong candidate for the property the host
   reflects into `accessibilityIdentifier`.
-  - `IdentifierStamp` (a wire sink) stamps **key 9 = `moth.open`** onto the
-    anchor row (the one `SettingsLabelSink` relabels to "Moth"). If the observer
-    then reads `moth.open` on that row when tapped, key 9 → `accessibilityIdentifier`
-    is confirmed.
-  - The `moth-tap::Registry` is wired into the observer: a `moth.*` match now
-    calls `press()` and logs the outcome (`action=fired`); `moth.open` is
-    registered to a provisional action (flip the plugin switch) so a routed tap
-    has a visible effect.
+  - **Key 9 = `accessibilityId` is confirmed** by decoding the build's
+    property-name table (see `phoenix-properties.md`) — key 9 is literally
+    named `accessibilityId`, the source the host reflects into
+    `accessibilityIdentifier`.
+  - `IdentifierStamp` (a wire sink) rewrites **key 9** on the tappable *row*
+    node — found by its `accessibilityLabel` (key 11) — to `moth.open`. (The
+    first attempt tagged the inner value node by its `text`, key 499, which the
+    row's own id shadows during the observer's hit-walk; tagging the row fixes
+    it.) `SettingsLabelSink` still relabels the row's visible text to "Moth".
+  - The `moth-tap::Registry` is wired into the observer: a `moth.*` match calls
+    `press()` and logs the outcome (`action=fired`); `moth.open` runs a
+    provisional action (flip the plugin switch) so a routed tap has a visible
+    effect.
   - *On-device:* run `libmoth-plugins-uikit.dylib`, open Settings, tap the
     relabelled "Moth" (Account Standing) row. Expect `uikit tap:
-    moth=moth.open action=fired …` — that line proves key 9 feeds
-    `accessibilityIdentifier` *and* the tap→registry→action chain end-to-end.
+    moth=moth.open action=fired …`.
 - **Step 3+ — the section.** Present a Moth sheet / sub-screen whose rows are
   tagged `moth.*` and wired to the plugin toggle, theme picker, and catalog
   install.

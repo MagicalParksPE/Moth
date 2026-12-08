@@ -21,10 +21,17 @@ mod themes;
 #[cfg(feature = "bridge")]
 const SETTINGS_ANCHOR: &str = "All good";
 
-/// The identifier Moth stamps (key 9) onto the anchor row and registers an
-/// action for, so a tap on the relabelled "Moth" row routes to that action.
+/// The identifier Moth stamps (key 9 = `accessibilityId`) onto the anchor row,
+/// and registers an action for, so a tap on the relabelled "Moth" row routes to
+/// that action.
 #[cfg(feature = "bridge")]
 const MOTH_OPEN_ID: &str = "moth.open";
+
+/// Substring of the anchor row's `accessibilityLabel` (key 11) used to find the
+/// tappable row to tag. The Account Standing row's label is "Account Standing,
+/// All good"; matching the title part is robust to the value suffix.
+#[cfg(feature = "bridge")]
+const SETTINGS_ANCHOR_LABEL: &str = "Account Standing";
 
 /// Build identity, stamped at compile time by build.rs (git short SHA, or
 /// "unknown"). Logged at launch so a captured log reveals exactly which dylib
@@ -140,12 +147,13 @@ pub fn boot() {
     // from the probe's `ui: set … 499=…` lines if the row moves. No taps yet.
     #[cfg(feature = "bridge")]
     {
-        // Stamp the anchor row's identifier (key 9 → accessibilityIdentifier)
-        // so the UIKit observer can recognise a tap on it. Installed before the
-        // relabel so it still matches the original anchor text.
+        // Tag the anchor *row* (matched by its accessibilityLabel) with key 9 =
+        // accessibilityId so the UIKit observer recognises a tap on it. The row
+        // carries the label; its inner value node carries the visible text the
+        // relabel below rewrites.
         moth_bridge::install_sink(Box::new(moth_bridge::IdentifierStamp::new(
             log.clone(),
-            SETTINGS_ANCHOR.to_owned(),
+            SETTINGS_ANCHOR_LABEL.to_owned(),
             MOTH_OPEN_ID.to_owned(),
         )));
         #[cfg(feature = "plugins")]
