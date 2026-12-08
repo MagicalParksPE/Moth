@@ -253,9 +253,9 @@ fn catalog_dir() -> std::path::PathBuf {
 /// (`settings-patch: body …`). Empty keeps the toggle inert — it then never
 /// acts on a guessed or unrelated setting.
 #[cfg(feature = "bridge")]
-const TOGGLE_ON_SIG: &[u8] = &[];
+const TOGGLE_ON_SIG: &[u8] = b"\"WgQaAggB\"";
 #[cfg(feature = "bridge")]
-const TOGGLE_OFF_SIG: &[u8] = &[];
+const TOGGLE_OFF_SIG: &[u8] = b"\"WgIaAA==\"";
 
 /// Flip the plugin kill-switch to match `enabled`: enabling removes
 /// `moth-plugins-off.txt`, disabling writes it. Mirrors [`plugins_enabled`].
