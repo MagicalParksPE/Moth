@@ -21,8 +21,14 @@ mod themes;
 #[cfg(feature = "bridge")]
 const SETTINGS_ANCHOR: &str = "All good";
 
+/// Build identity, stamped at compile time by build.rs (git short SHA, or
+/// "unknown"). Logged at launch so a captured log reveals exactly which dylib
+/// is running — the definitive check that an on-device build matches the repo.
+const MOTH_BUILD: &str = env!("MOTH_BUILD");
+
 pub fn boot() {
     let log = RingLog::new(4000);
+    log.push(format!("moth: build {MOTH_BUILD}"));
     moth_bridge::install_sink(Box::new(BufferSink::new(log.clone())));
     moth_bridge::install_sink(Box::new(FrameLogger::default()));
     // First matching sink (M3): tap the store/settings channel (opcode 0x34)
@@ -152,11 +158,15 @@ pub fn boot() {
     } else {
         log.push("plugins: disabled (moth-plugins-off.txt present)");
     }
-    log.push("moth-loader: boot");
-    log::info!(
-        "moth-loader: boot ({} sink(s))",
+    // Authoritative end-of-boot banner in the captured log: if this line is
+    // absent, boot didn't finish; if the sink count or build is wrong, the
+    // running dylib isn't the one just built.
+    let banner = format!(
+        "moth-loader: boot complete — build {MOTH_BUILD}, {} sink(s)",
         moth_bridge::installed_sinks()
     );
+    log.push(banner.clone());
+    log::info!("{banner}");
 
     // In a `recon` build this scans the image and starts the viewer; a `locate`
     // build also logs the resolved bridge slots, and a `bridge` build performs
