@@ -21,6 +21,11 @@ mod themes;
 #[cfg(feature = "bridge")]
 const SETTINGS_ANCHOR: &str = "All good";
 
+/// The identifier Moth stamps (key 9) onto the anchor row and registers an
+/// action for, so a tap on the relabelled "Moth" row routes to that action.
+#[cfg(feature = "bridge")]
+const MOTH_OPEN_ID: &str = "moth.open";
+
 /// Build identity, stamped at compile time by build.rs (git short SHA, or
 /// "unknown"). Logged at launch so a captured log reveals exactly which dylib
 /// is running — the definitive check that an on-device build matches the repo.
@@ -135,6 +140,14 @@ pub fn boot() {
     // from the probe's `ui: set … 499=…` lines if the row moves. No taps yet.
     #[cfg(feature = "bridge")]
     {
+        // Stamp the anchor row's identifier (key 9 → accessibilityIdentifier)
+        // so the UIKit observer can recognise a tap on it. Installed before the
+        // relabel so it still matches the original anchor text.
+        moth_bridge::install_sink(Box::new(moth_bridge::IdentifierStamp::new(
+            log.clone(),
+            SETTINGS_ANCHOR.to_owned(),
+            MOTH_OPEN_ID.to_owned(),
+        )));
         #[cfg(feature = "plugins")]
         let state = if plugins_enabled() { "on" } else { "off" };
         #[cfg(not(feature = "plugins"))]
@@ -207,7 +220,18 @@ pub fn boot() {
     // are tagged, routes a `moth.*` id to a Moth action; this step logs the
     // identifier chain to reveal Discord's settings-row scheme.
     #[cfg(all(target_os = "ios", feature = "uikit"))]
-    moth_bridge::uikit::install_tap_recon(log.clone());
+    {
+        let mut registry = moth_tap::Registry::new();
+        let action_log = log.clone();
+        registry.register(MOTH_OPEN_ID, move || {
+            action_log.push("moth action: open settings — tap routed end-to-end".to_owned());
+            // Provisional proof: flip the master plugin switch so the routed
+            // tap has a visible effect. The dedicated Moth sheet is step 3.
+            #[cfg(feature = "plugins")]
+            set_plugins_enabled(!plugins_enabled());
+        });
+        moth_bridge::uikit::install_tap_recon(log.clone(), registry);
+    }
 
     // In a `recon` build this scans the image and starts the viewer; a `locate`
     // build also logs the resolved bridge slots, and a `bridge` build performs

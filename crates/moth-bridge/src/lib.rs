@@ -1012,6 +1012,93 @@ impl SettingsLabelSink {
     }
 }
 
+/// Phoenix property key carrying a node's string **identifier** (`main-app`,
+/// `main-screen`, …). On-device recon (`docs/settings-ui.md`) showed the host
+/// reflects this into a view's `accessibilityIdentifier` — the handle the
+/// UIKit tap observer reads. Setting it on a Moth-owned row is how that row
+/// becomes recognisable at tap time.
+const PROP_IDENT: u16 = 9;
+
+/// Stamps a Moth identifier onto the node that currently carries
+/// `PROP_TEXT == anchor`, by setting [`PROP_IDENT`] (key 9) on that same node.
+/// Paired with [`SettingsLabelSink`] (which relabels the anchor's visible text
+/// to "Moth"), this gives a real, visible, tappable row a `moth.*` identifier —
+/// both the confirmation that key 9 feeds `accessibilityIdentifier` and the
+/// first routable Moth row. Install it *before* the label sink so it still sees
+/// the original anchor text.
+pub struct IdentifierStamp {
+    log: RingLog,
+    anchor: String,
+    identifier: String,
+    total: u32,
+}
+
+impl IdentifierStamp {
+    #[must_use]
+    pub fn new(log: RingLog, anchor: String, identifier: String) -> Self {
+        Self {
+            log,
+            anchor,
+            identifier,
+            total: 0,
+        }
+    }
+
+    /// If `props` belongs to the anchor node (carries `PROP_TEXT == anchor`),
+    /// set its [`PROP_IDENT`] to the Moth identifier (adding the key if absent).
+    fn stamp(&self, props: &mut Vec<(u16, moth_wire::tlv::Tlv)>, changed: &mut u32) {
+        let is_anchor = props.iter().any(|(k, v)| {
+            *k == PROP_TEXT && matches!(v, moth_wire::tlv::Tlv::Str(s) if *s == self.anchor)
+        });
+        if !is_anchor {
+            return;
+        }
+        let ident = moth_wire::tlv::Tlv::Str(self.identifier.clone());
+        if let Some((_, val)) = props.iter_mut().find(|(k, _)| *k == PROP_IDENT) {
+            *val = ident;
+        } else {
+            props.push((PROP_IDENT, ident));
+        }
+        *changed += 1;
+    }
+}
+
+impl Sink for IdentifierStamp {
+    fn name(&self) -> &str {
+        "identifier-stamp"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(mut batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass;
+        }
+        let mut changed = 0u32;
+        for op in &mut batch.ops {
+            match op {
+                moth_ui::batch::Op::CreateNode { props, .. }
+                | moth_ui::batch::Op::SetNode { props, .. } => self.stamp(props, &mut changed),
+                _ => {}
+            }
+        }
+        if changed == 0 {
+            return Action::Pass;
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        self.total += changed;
+        self.log.push(format!(
+            "identifier-stamp: tagged {:?} with id={:?} ({changed}, total {})",
+            self.anchor, self.identifier, self.total
+        ));
+        Action::Replace(out)
+    }
+}
+
 impl Sink for SettingsLabelSink {
     fn name(&self) -> &str {
         "settings-label"
@@ -1946,6 +2033,75 @@ mod tests {
         )));
         let out = c.run(frame).expect("not dropped");
         assert_eq!(out.bytes, original, "no match → frame unchanged");
+    }
+
+    #[test]
+    fn identifier_stamp_tags_anchor_node_with_key9() {
+        use moth_wire::tlv::Tlv;
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[
+                // The anchor row (carries the anchor text on key 499).
+                moth_ui::batch::Op::SetNode {
+                    node: 1059,
+                    props: vec![(PROP_TEXT, Tlv::Str("All good".to_owned()))],
+                },
+                // An unrelated row — must not be tagged.
+                moth_ui::batch::Op::SetNode {
+                    node: 1060,
+                    props: vec![(PROP_TEXT, Tlv::Str("Leave me".to_owned()))],
+                },
+            ]),
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(IdentifierStamp::new(
+            RingLog::new(4),
+            "All good".to_owned(),
+            "moth.open".to_owned(),
+        )));
+        let out = c.run(frame).expect("not dropped");
+        let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
+        // Anchor node gains key 9 = the moth identifier.
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
+            panic!();
+        };
+        let id = props.iter().find(|(k, _)| *k == PROP_IDENT);
+        assert_eq!(id.map(|(_, v)| v), Some(&Tlv::Str("moth.open".to_owned())));
+        // Unrelated node is untouched (no key 9 added).
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[1] else {
+            panic!();
+        };
+        assert!(props.iter().all(|(k, _)| *k != PROP_IDENT));
+    }
+
+    #[test]
+    fn identifier_stamp_overwrites_existing_key9() {
+        use moth_wire::tlv::Tlv;
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[moth_ui::batch::Op::SetNode {
+                node: 1,
+                props: vec![
+                    (PROP_IDENT, Tlv::Str("discord.row".to_owned())),
+                    (PROP_TEXT, Tlv::Str("All good".to_owned())),
+                ],
+            }]),
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(IdentifierStamp::new(
+            RingLog::new(4),
+            "All good".to_owned(),
+            "moth.open".to_owned(),
+        )));
+        let out = c.run(frame).expect("not dropped");
+        let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
+            panic!();
+        };
+        // Exactly one key-9 entry, now the Moth id (no duplicate appended).
+        let nines: Vec<_> = props.iter().filter(|(k, _)| *k == PROP_IDENT).collect();
+        assert_eq!(nines.len(), 1);
+        assert_eq!(nines[0].1, Tlv::Str("moth.open".to_owned()));
     }
 
     #[test]

@@ -35,7 +35,7 @@ plugins-bindgen = ["plugins", "moth-bridge/plugins-bindgen"]
 # Device-only; combine with `plugins-bindgen` for the on-device dylib. Kept out
 # of the default `bridge`/`plugins` chain so an objc2 build issue can't block the
 # other artifacts. See docs/settings-ui.md.
-uikit = ["bridge", "moth-bridge/uikit"]
+uikit = ["bridge", "moth-bridge/uikit", "dep:moth-tap"]
 
 [dependencies]
 moth-bridge.workspace = true
@@ -47,6 +47,7 @@ moth-runtime = { workspace = true, optional = true }
 moth-api = { workspace = true, optional = true }
 moth-themes = { workspace = true, optional = true }
 moth-catalog = { workspace = true, optional = true }
+moth-tap = { workspace = true, optional = true }
 
 # iOS-only: registers a dyld load-time constructor (__mod_init_func) so the
 # injected dylib actually runs when Discord loads it. Not needed on host.

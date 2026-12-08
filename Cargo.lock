@@ -348,6 +348,7 @@ dependencies = [
  "moth-macho",
  "moth-recon",
  "moth-runtime",
+ "moth-tap",
  "moth-themes",
 ]
 

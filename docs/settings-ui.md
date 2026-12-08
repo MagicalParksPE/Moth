@@ -69,9 +69,24 @@ The identifier string is the glue between "the view Moth drew via the wire" and
   key that carries `accessibilityIdentifier` over the wire.
   - *On-device:* run the `libmoth-plugins-uikit.dylib` artifact, open Settings,
     tap a few rows, and read the `uikit tap:` lines.
-- **Step 2 — tag + route.** Relabel an anchor row to "Moth" and set its
-  `accessibilityIdentifier` to `moth.open` over the wire; register a handler in
-  the `Registry`; confirm the tap fires the handler.
+- **Step 2 (this change) — tag + route.** On-device recon confirmed Discord
+  tags its rows with clean `accessibilityIdentifier`s (`settings.row.account`,
+  `settings.appearance.theme:N`, …) but sets them host-side — they don't appear
+  verbatim on the wire. The wire *does* carry node string-ids on **key 9**
+  (`main-app`, `main-screen`), the strong candidate for the property the host
+  reflects into `accessibilityIdentifier`.
+  - `IdentifierStamp` (a wire sink) stamps **key 9 = `moth.open`** onto the
+    anchor row (the one `SettingsLabelSink` relabels to "Moth"). If the observer
+    then reads `moth.open` on that row when tapped, key 9 → `accessibilityIdentifier`
+    is confirmed.
+  - The `moth-tap::Registry` is wired into the observer: a `moth.*` match now
+    calls `press()` and logs the outcome (`action=fired`); `moth.open` is
+    registered to a provisional action (flip the plugin switch) so a routed tap
+    has a visible effect.
+  - *On-device:* run `libmoth-plugins-uikit.dylib`, open Settings, tap the
+    relabelled "Moth" (Account Standing) row. Expect `uikit tap:
+    moth=moth.open action=fired …` — that line proves key 9 feeds
+    `accessibilityIdentifier` *and* the tap→registry→action chain end-to-end.
 - **Step 3+ — the section.** Present a Moth sheet / sub-screen whose rows are
   tagged `moth.*` and wired to the plugin toggle, theme picker, and catalog
   install.

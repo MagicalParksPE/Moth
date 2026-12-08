@@ -42,6 +42,10 @@ const MAX_ATTEMPTS: usize = 100;
 const RETRY_MS: u64 = 150;
 
 static TAP_LOG: OnceLock<RingLog> = OnceLock::new();
+/// The identifier→action registry. Built and fully populated by the caller
+/// before install; read-only afterwards, pressed from the (main-thread) tap
+/// handler. Absent until `install_tap_recon` provides one (recon-only mode).
+static REGISTRY: OnceLock<moth_tap::Registry> = OnceLock::new();
 /// Our shared observer, leaked (+1) and kept forever: a gesture recogniser does
 /// not retain its target or delegate, so Moth must keep it alive. Stored as a
 /// raw pointer bits value; only ever touched on the main thread.
@@ -74,11 +78,13 @@ define_class!(
     }
 );
 
-/// Install the tap observer. Safe to call from any thread at load time: the
-/// actual UIKit work is scheduled onto the main queue, and retried until the
-/// key window exists. Call once, early (e.g. from loader boot).
-pub fn install_tap_recon(log: RingLog) {
+/// Install the tap observer with an action `registry`. Safe to call from any
+/// thread at load time: the actual UIKit work is scheduled onto the main
+/// queue, and retried until the key window exists. Call once, early (e.g. from
+/// loader boot), with the registry already populated.
+pub fn install_tap_recon(log: RingLog, registry: moth_tap::Registry) {
     let _ = TAP_LOG.set(log);
+    let _ = REGISTRY.set(registry);
     schedule(0);
 }
 
@@ -203,9 +209,21 @@ fn on_tap(recognizer: *mut AnyObject) {
             current = superview;
         }
 
+        // Dispatch a Moth-tagged tap to its action; a non-Moth tap is only
+        // logged (recon). The registry is read-only post-install, so a shared
+        // reference is safe from the main-thread handler.
+        let outcome = match (matched.as_deref(), REGISTRY.get()) {
+            (Some(id), Some(registry)) => match registry.press(id) {
+                moth_tap::Pressed::Fired => "fired",
+                moth_tap::Pressed::NoHandler => "no-handler",
+                moth_tap::Pressed::NotMoth => "not-moth",
+            },
+            (Some(_), None) => "no-registry",
+            (None, _) => "-",
+        };
         let matched = matched.as_deref().unwrap_or("-");
         log_line(format!(
-            "uikit tap: moth={matched} chain=[{}]",
+            "uikit tap: moth={matched} action={outcome} chain=[{}]",
             chain.join(" < ")
         ));
     });
