@@ -303,6 +303,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "moth-catalog"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "moth-host"
 version = "0.0.0"
 
@@ -314,6 +321,7 @@ dependencies = [
  "log",
  "moth-api",
  "moth-bridge",
+ "moth-catalog",
  "moth-logview",
  "moth-macho",
  "moth-recon",

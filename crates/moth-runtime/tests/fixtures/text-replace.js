@@ -43,6 +43,7 @@ var MothPlugin = (() => {
       name: "Text Replace",
       version: "0.1.0",
       author: "moth",
+      description: "Rewrite outgoing message text by rule (e.g. brb \u2192 be right back)",
       grants: ["messages"]
     },
     onLoad() {

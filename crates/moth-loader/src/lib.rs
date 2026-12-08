@@ -155,6 +155,27 @@ pub fn boot() {
             log.push(format!("plugins: starting {} ({})", p.id, p.version));
             moth_bridge::install_sink(Box::new(moth_bridge::PluginSink::new(log.clone(), p)));
         }
+        // Report what the catalog offers vs. what's installed (the native
+        // settings UI will drive install from here; this is read-only).
+        let catalog = moth_catalog::list(&catalog_dir(), &plugins_dir());
+        if catalog.is_empty() {
+            log.push("catalog: none (Documents/moth/catalog/ empty)");
+        } else {
+            for e in &catalog {
+                log.push(format!(
+                    "catalog: {} v{} [{}] grants={} — {}",
+                    e.id,
+                    e.version,
+                    if e.installed {
+                        "installed"
+                    } else {
+                        "available"
+                    },
+                    e.grants.join("+"),
+                    e.name
+                ));
+            }
+        }
     } else {
         log.push("plugins: disabled (moth-plugins-off.txt present)");
     }
@@ -220,13 +241,17 @@ fn themes_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{home}/Documents/moth/themes"))
 }
 
-/// Proto-delta body signatures of the hijacked toggle's ON and OFF settings
-/// writes, pinned from a `SettingsPatchProbe` capture. The chosen toggle maps to
-/// settings-proto path 11.3.1 (`5a .. 1a .. 08 01`): toggling it ON writes
-/// `{"settings":"WgQaAggB"}` (field set true) and OFF writes
-/// `{"settings":"WgIaAA=="}` (field cleared). The quotes anchor each as a
-/// complete base64 value, so a full-proto sync can't substring-match. Empty
-/// would keep the toggle inert; retune these if the dedicated toggle changes.
+/// Where the installable plugin catalog lives: `Documents/moth/catalog/`.
+#[cfg(feature = "plugins")]
+fn catalog_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!("{home}/Documents/moth/catalog"))
+}
+
+/// Proto-delta body signatures of the relabeled toggle's ON and OFF settings
+/// writes, to be pinned from a `SettingsPatchProbe` capture
+/// (`settings-patch: body …`). Empty keeps the toggle inert — it then never
+/// acts on a guessed or unrelated setting.
 #[cfg(feature = "bridge")]
 const TOGGLE_ON_SIG: &[u8] = b"\"WgQaAggB\"";
 #[cfg(feature = "bridge")]

@@ -35,6 +35,7 @@ function manifestText(m) {
   if (m.name) lines.push(`name = ${m.name}`);
   if (m.version) lines.push(`version = ${m.version}`);
   if (m.author) lines.push(`author = ${m.author}`);
+  if (m.description) lines.push(`description = ${m.description}`);
   lines.push(`grants = ${m.grants.join(", ")}`);
   return lines.join("\n") + "\n";
 }

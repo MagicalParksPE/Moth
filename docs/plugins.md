@@ -55,3 +55,20 @@ and requested capabilities in `definePlugin({ manifest: { id, grants, … }, …
 declared `manifest.grants`, so the folder drops straight into
 `Documents/moth/plugins/`.
 
+## Catalog
+
+The catalog is a directory of *available* plugins, laid out exactly like the
+install directory so SDK output drops straight in:
+
+```text
+Documents/moth/catalog/<id>/manifest    (adds an optional `description` line)
+Documents/moth/catalog/<id>/plugin.js
+```
+
+Installing an entry copies its folder from `catalog/` into `plugins/<id>/`
+(`moth-catalog::install`). At launch Moth logs each catalog entry and whether
+it's `installed` or `available`. Browsing and the install action will be driven
+by Moth's native settings section; `moth-catalog` is the data + install layer it
+calls. The catalog has no network dependency — a catalog is just a directory
+(shipped with the app, synced, or later populated from a remote index).
+

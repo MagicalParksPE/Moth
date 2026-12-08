@@ -20,6 +20,7 @@ members = [
     "crates/moth-ui",
     "crates/moth-themes",
     "crates/moth-settings",
+    "crates/moth-catalog",
     "tools/moth-patcher",
 ]
 
@@ -43,6 +44,7 @@ moth-locate = { path = "crates/moth-locate" }
 moth-ui = { path = "crates/moth-ui" }
 moth-runtime = { path = "crates/moth-runtime" }
 moth-themes = { path = "crates/moth-themes" }
+moth-catalog = { path = "crates/moth-catalog" }
 
 # Third-party (declared centrally; enable per crate)
 thiserror = "2"
