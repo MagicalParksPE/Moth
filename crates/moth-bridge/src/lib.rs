@@ -738,6 +738,96 @@ impl Sink for TintSink {
     }
 }
 
+/// Node property key observed to carry a node's visible text value (e.g.
+/// `"All good"`, `"Block"`). Phoenix has no `text` node kind — text is a string
+/// prop on a `view`.
+const PROP_TEXT: u16 = 499;
+
+/// Read-only native Moth surface (M5): relabel one existing settings row's
+/// visible text to a live Moth status line, reusing the proven node-modify path
+/// (like [`TintSink`], but on a string prop). It matches a pinned `anchor`
+/// string on [`PROP_TEXT`] and rewrites that value to `replacement`; the batch
+/// is re-encoded byte-exact by `moth-ui`, which recomputes every length, so a
+/// text of any size is safe. No nodes are created and no taps are handled — this
+/// draws Moth into settings read-only. Tap handling (making it a real toggle) is
+/// a later step once the guest-side event channel is mapped.
+///
+/// `anchor` is pinned from an on-device capture (the probe's `ui: set … 499=…`
+/// lines); it is matched exactly, and `replacement` never equals it, so the
+/// rewrite is idempotent within a batch and reapplies cleanly on each redraw.
+pub struct SettingsLabelSink {
+    log: RingLog,
+    anchor: String,
+    replacement: String,
+    total: u32,
+}
+
+impl SettingsLabelSink {
+    #[must_use]
+    pub fn new(log: RingLog, anchor: String, replacement: String) -> Self {
+        Self {
+            log,
+            anchor,
+            replacement,
+            total: 0,
+        }
+    }
+
+    /// Rewrite any [`PROP_TEXT`] value equal to `anchor` to `replacement`.
+    fn relabel(&self, props: &mut [(u16, moth_wire::tlv::Tlv)], changed: &mut u32) {
+        for (key, val) in props.iter_mut() {
+            if *key == PROP_TEXT {
+                if let moth_wire::tlv::Tlv::Str(s) = val {
+                    if *s == self.anchor {
+                        *val = moth_wire::tlv::Tlv::Str(self.replacement.clone());
+                        *changed += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Sink for SettingsLabelSink {
+    fn name(&self) -> &str {
+        "settings-label"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if frame.kind() != FrameKind::UiOpBatch {
+            return Action::Pass;
+        }
+        let Some(mut batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
+            return Action::Pass;
+        };
+        if batch.truncated {
+            return Action::Pass; // don't rewrite a batch we can't fully rebuild
+        }
+        let mut changed = 0u32;
+        for op in &mut batch.ops {
+            match op {
+                moth_ui::batch::Op::CreateNode { props, .. }
+                | moth_ui::batch::Op::SetNode { props, .. } => self.relabel(props, &mut changed),
+                moth_ui::batch::Op::SetNodeObject {
+                    value: moth_wire::tlv::Tlv::Object(fields),
+                    ..
+                } => self.relabel(fields, &mut changed),
+                _ => {}
+            }
+        }
+        if changed == 0 {
+            return Action::Pass;
+        }
+        let out = moth_ui::batch::encode_batch(&batch);
+        self.total += changed;
+        self.log.push(format!(
+            "settings-label: relabeled {:?} -> {:?} ({changed}, total {})",
+            self.anchor, self.replacement, self.total
+        ));
+        Action::Replace(out)
+    }
+}
+
 /// UI recon for M5: decode guest→host UI-op batches with `moth-ui` and log the
 /// view tree's shape — each `CreateNode`'s id/kind and any string-valued props
 /// (so text nodes, the prop key that carries their text, and a safe node
@@ -1283,6 +1373,68 @@ mod tests {
             panic!();
         };
         assert_eq!(props[0].1, moth_wire::tlv::Tlv::I64(MOTH_TINT));
+    }
+
+    #[test]
+    fn settings_label_relabels_matching_text_byte_exact() {
+        use moth_wire::tlv::Tlv;
+        // A row whose visible value (key 499) is the anchor, plus an unrelated
+        // string that must be left untouched.
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[
+                moth_ui::batch::Op::SetNode {
+                    node: 1059,
+                    props: vec![(PROP_TEXT, Tlv::Str("All good".to_owned()))],
+                },
+                moth_ui::batch::Op::SetNode {
+                    node: 1060,
+                    props: vec![(PROP_TEXT, Tlv::Str("Leave me".to_owned()))],
+                },
+            ]),
+        };
+        let mut c = SinkChain::new();
+        c.install(Box::new(SettingsLabelSink::new(
+            RingLog::new(4),
+            "All good".to_owned(),
+            "All good · Moth: plugins on".to_owned(),
+        )));
+        let out = c.run(frame).expect("not dropped");
+        let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
+        // Matching row relabeled...
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
+            panic!();
+        };
+        assert_eq!(
+            props[0].1,
+            Tlv::Str("All good · Moth: plugins on".to_owned())
+        );
+        // ...unrelated row untouched.
+        let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[1] else {
+            panic!();
+        };
+        assert_eq!(props[0].1, Tlv::Str("Leave me".to_owned()));
+    }
+
+    #[test]
+    fn settings_label_passes_through_when_no_anchor_match() {
+        use moth_wire::tlv::Tlv;
+        let frame = Frame {
+            direction: Direction::GuestToHost,
+            bytes: moth_ui::batch::encode_ops(&[moth_ui::batch::Op::SetNode {
+                node: 7,
+                props: vec![(PROP_TEXT, Tlv::Str("Something else".to_owned()))],
+            }]),
+        };
+        let original = frame.bytes.clone();
+        let mut c = SinkChain::new();
+        c.install(Box::new(SettingsLabelSink::new(
+            RingLog::new(4),
+            "All good".to_owned(),
+            "x".to_owned(),
+        )));
+        let out = c.run(frame).expect("not dropped");
+        assert_eq!(out.bytes, original, "no match → frame unchanged");
     }
 
     #[test]
