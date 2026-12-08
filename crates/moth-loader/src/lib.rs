@@ -9,6 +9,8 @@ use moth_bridge::{BufferSink, FrameLogger, RingLog};
 
 #[cfg(feature = "plugins")]
 mod plugins;
+#[cfg(feature = "bridge")]
+mod themes;
 
 /// Boot sequence. Installs the bridge sinks (a shared capture buffer + the
 /// frame logger). In a `recon` build on iOS it then scans the Phoenix image and
@@ -67,10 +69,26 @@ pub fn boot() {
     // live view traffic before Moth emits its own UI.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::BatchRoundtrip::new(log.clone())));
-    // M5 milestone: first Moth-drawn change — recolor background-color props to
-    // the Moth tint through the UI-op encoder. Visible and reversible.
+    // M7 themes: apply colour remaps from any theme on disk
+    // (Documents/moth/themes/<id>/colors). If a theme is present it supersedes
+    // the M5 demo tint; otherwise the tint runs as the first-Moth-change proof.
     #[cfg(feature = "bridge")]
-    moth_bridge::install_sink(Box::new(moth_bridge::TintSink::new(log.clone())));
+    {
+        let themed = themes::load_themes_from(&themes_dir());
+        for note in &themed.notes {
+            log.push(format!("themes: {note}"));
+        }
+        if themed.remaps.is_empty() {
+            log.push("themes: none on disk — using the demo tint");
+            moth_bridge::install_sink(Box::new(moth_bridge::TintSink::new(log.clone())));
+        } else {
+            log.push(format!("themes: {} remap(s) active", themed.remaps.len()));
+            moth_bridge::install_sink(Box::new(moth_bridge::ThemeSink::new(
+                log.clone(),
+                &themed.remaps,
+            )));
+        }
+    }
     // M5 settings page (read-only first): relabel one existing settings row to a
     // live Moth status line, reusing the same node-modify path as the tint. The
     // anchor is a visible row value pinned from an on-device UI probe; retune it
@@ -161,6 +179,14 @@ fn plugins_enabled() -> bool {
 fn plugins_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(format!("{home}/Documents/moth/plugins"))
+}
+
+/// Where user themes live: `Documents/moth/themes/`. Empty/absent falls back to
+/// the demo tint.
+#[cfg(feature = "bridge")]
+fn themes_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!("{home}/Documents/moth/themes"))
 }
 
 /// iOS launch hook (manual symbol). Prefer the auto-run [`moth_ctor`] below;
