@@ -12,51 +12,66 @@ mutate a real row's text on the wire. The hard part is **interactivity**: a row
 we inject has no host-side (JavaScript) tap handler, so a tap on it normally
 does nothing. We need to know how a tap is reported before we can react to one.
 
-## What a tap looks like
+## Recon verdict: a tap does not name the node on the wire
 
-UI-op batches that *build* the view tree travel guest→host. User input travels
-the other way: **host→guest** (`Direction::HostToGuest`), as a host-call frame
-with a 20-byte header and no channel opcode. No existing sink watches that
-direction — every probe so far is guest→host (UI batches, or REST `0x2b`).
-
-The make-or-break question for an injected interactive row:
+UI-op batches that *build* the view tree travel guest→host; user input travels
+the other way, **host→guest** (`Direction::HostToGuest`). The `ViewEventProbe`
+recon captured that inbound channel. The make-or-break question was:
 
 > Does a tap event name the node that was hit?
 
-If it carries the tapped node's id, we can inject a row with a known id, watch
-host→guest for that id, and run our action (toggle / open catalog / pick theme)
-on a match — the same watch-and-react shape that drove the toggle hijack, with
-no JS handler. If it does not, we fall back to repurposing an existing
-navigable row's handler (relabel it "Moth", then replace its detail screen).
+**Answer: no.** Across a full capture, no inbound event referenced a settings
+row's node id (checked against the labelled rows `UiProbe` logged). What the
+host→guest channel actually carries is **layout measurements** (events keyed by
+the `width`/`height` props, the host reporting measured sizes), **gesture
+geometry** (coordinate/scalar streams with no node attached), and **system +
+gateway data** (`READY`, permissions, audio). Press resolution and hit-testing
+happen entirely in the host's own (JS/Hermes) layer; the guest never hears
+"row N was tapped." So an injected row cannot be recognised by watching the
+wire for its id — that signal does not exist.
 
-## The two recon probes (this step)
+## The mechanism that works: UIKit, keyed on identifiers
 
-Both are observe-only and host-tested.
+Studying how a Phoenix-native mod does it on iOS (for the *approach* only —
+Moth is clean-room and copies no third-party code) shows the press is caught
+*below* Phoenix, in Objective-C:
 
-- **`ViewEventProbe`** (`moth-bridge`) — logs *small* host→guest frames (a
-  gesture event is a few bytes; bulk gateway data is large, and is filtered out
-  by a payload-size gate) as hex + printable ASCII, plus every little-endian
-  `u32` in a plausible node-id range, scanned at each byte offset (the host
-  header's 12 "reserved" bytes are a candidate home for the id). Budget-bounded.
+1. **Tag the view.** An injected or relabelled view is given a namespaced
+   `accessibilityIdentifier`, e.g. `moth.toggle.plugins`.
+2. **Observe taps in UIKit.** A `UITapGestureRecognizer` on the key window
+   (non-cancelling, delegate allows simultaneous recognition, so it never
+   steals a tap) fires on every touch. Its handler hit-tests the point, walks
+   up the view hierarchy reading each view's `accessibilityIdentifier`, and on
+   a `moth.*` match dispatches that identifier to a Moth action.
 
-- **`UiProbe`** — now logs each `NodeList` with the id of the node that
-  immediately precedes it (`owner=#<id>`). `NodeList` carries no owner on the
-  wire; attachment is positional, so this tests the "children attach to the
-  previous node" hypothesis and names the container a Moth row would splice
-  into.
+The identifier string is the glue between "the view Moth drew via the wire" and
+"the tap Moth caught via UIKit." No node-press event is needed.
 
-## Reading an on-device capture
+## Architecture
 
-1. Open **Settings** (so `UiProbe` logs the settings tree: the scroll/list
-   container, its `owner=#…` child list, and a row template) — then tap a few
-   known rows and watch the `view-event` lines.
-2. In the `view-event` lines, cross-reference the candidate ids against the
-   node ids `UiProbe` logged for the rows you tapped. A match on the tapped
-   row's id is the green light for id-based injection; a stable id that is
-   *not* a tree node (e.g. a gesture-recogniser handle) steers us to the
-   repurpose-existing-row fallback.
-3. From the settings container's `owner=#…` id and its child-id list, we learn
-   where to splice a Moth row and in what order.
+- **`moth-tap`** (pure Rust, host-tested) — the clean-room core: the `moth.*`
+  identifier scheme, a `classify()` into a `TapTarget`, and a `Registry`
+  mapping an exact identifier to a handler closure, with a `press()` that fires
+  it. All the decision logic lives here, exercised with no device.
+- **`moth-bridge::uikit`** (device-only, `uikit` feature, pulls `objc2`) — the
+  thin Objective-C layer: defines the gesture observer class, installs the
+  recogniser on the key window (retried on the main queue until the window
+  exists), reads the hit view's identifier chain, and (later) routes a match
+  through the `Registry`.
 
-The design of the injected section (id-based vs. repurpose) is decided by what
-this capture shows.
+## Status & plan
+
+- **Step 1 (this change) — foundation + UIKit-layer recon.** The `moth-tap`
+  registry lands host-tested; `uikit` installs the observer and *logs* the
+  identifier chain of whatever is tapped (`uikit tap: moth=… chain=[…]`). This
+  de-risks the gesture install on-device and reveals Discord's own settings-row
+  identifier scheme — so we can pick a relabel anchor and confirm the property
+  key that carries `accessibilityIdentifier` over the wire.
+  - *On-device:* run the `libmoth-plugins-uikit.dylib` artifact, open Settings,
+    tap a few rows, and read the `uikit tap:` lines.
+- **Step 2 — tag + route.** Relabel an anchor row to "Moth" and set its
+  `accessibilityIdentifier` to `moth.open` over the wire; register a handler in
+  the `Registry`; confirm the tap fires the handler.
+- **Step 3+ — the section.** Present a Moth sheet / sub-screen whose rows are
+  tagged `moth.*` and wired to the plugin toggle, theme picker, and catalog
+  install.

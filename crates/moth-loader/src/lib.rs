@@ -202,6 +202,13 @@ pub fn boot() {
     log.push(banner.clone());
     log::info!("{banner}");
 
+    // Native-settings interactivity (device-only): install the UIKit tap
+    // observer. It reads a tapped view's accessibilityIdentifier and, once rows
+    // are tagged, routes a `moth.*` id to a Moth action; this step logs the
+    // identifier chain to reveal Discord's settings-row scheme.
+    #[cfg(all(target_os = "ios", feature = "uikit"))]
+    moth_bridge::uikit::install_tap_recon(log.clone());
+
     // In a `recon` build this scans the image and starts the viewer; a `locate`
     // build also logs the resolved bridge slots, and a `bridge` build performs
     // the vtable swap (moth_bridge::ios::install). See docs/m2-ondevice-runbook.md.

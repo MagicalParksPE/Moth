@@ -21,6 +21,7 @@ members = [
     "crates/moth-themes",
     "crates/moth-settings",
     "crates/moth-catalog",
+    "crates/moth-tap",
     "tools/moth-patcher",
 ]
 
@@ -45,6 +46,7 @@ moth-ui = { path = "crates/moth-ui" }
 moth-runtime = { path = "crates/moth-runtime" }
 moth-themes = { path = "crates/moth-themes" }
 moth-catalog = { path = "crates/moth-catalog" }
+moth-tap = { path = "crates/moth-tap" }
 
 # Third-party (declared centrally; enable per crate)
 thiserror = "2"
