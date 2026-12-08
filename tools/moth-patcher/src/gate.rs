@@ -108,6 +108,33 @@ pub fn locator_for_build(build: &str) -> Result<Box<dyn GateLocator>, GateError>
     }
 }
 
+/// What the patcher should do about the access gate, given the target build and
+/// the `--skip-gate` flag. Keeps the decision testable and out of `main`.
+pub enum GatePlan {
+    /// Patch the gate with this locator.
+    Patch(Box<dyn GateLocator>),
+    /// Intentionally skip the gate (the reason is reported to the user).
+    Skip(&'static str),
+    /// No locator for this build and the user did not opt to skip — the caller
+    /// should stop with guidance rather than guess at offsets.
+    Unknown(String),
+}
+
+/// Decide the gate action. `--skip-gate` always wins (the gate is unnecessary
+/// when the account already has Phoenix access, e.g. a sideloaded/TestFlight
+/// build on an enabled account). Otherwise a known build is patched, and an
+/// unknown build is reported so the caller can ask the user to pass
+/// `--skip-gate` rather than patching the wrong bytes.
+pub fn plan_gate(build: &str, skip: bool) -> GatePlan {
+    if skip {
+        return GatePlan::Skip("--skip-gate");
+    }
+    match locator_for_build(build) {
+        Ok(loc) => GatePlan::Patch(loc),
+        Err(_) => GatePlan::Unknown(build.to_owned()),
+    }
+}
+
 /// Apply the gate patch to a copy of `image`, returning the new bytes and a
 /// per-site outcome. Verifies each site holds the stock prologue (or is already
 /// the stub) before touching it; refuses on anything else.
@@ -188,5 +215,23 @@ mod tests {
             apply(&img, &loc),
             Err(GateError::UnexpectedBytes { .. })
         ));
+    }
+
+    #[test]
+    fn gate_plan_skip_wins_even_for_known_build() {
+        assert!(matches!(plan_gate("124398", true), GatePlan::Skip(_)));
+    }
+
+    #[test]
+    fn gate_plan_patches_known_build() {
+        assert!(matches!(plan_gate("124398", false), GatePlan::Patch(_)));
+    }
+
+    #[test]
+    fn gate_plan_unknown_build_without_skip() {
+        match plan_gate("126234", false) {
+            GatePlan::Unknown(b) => assert_eq!(b, "126234"),
+            _ => panic!("expected Unknown for an unregistered build"),
+        }
     }
 }
