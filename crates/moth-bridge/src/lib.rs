@@ -749,13 +749,51 @@ impl Sink for TintSink {
 pub struct UiProbe {
     log: RingLog,
     budget: usize,
+    /// Kinds already logged, so each node kind is shown once (the first example
+    /// is the template) without re-logging every node of a common kind.
+    seen_kinds: std::collections::BTreeSet<String>,
 }
 
 impl UiProbe {
     #[must_use]
     pub fn new(log: RingLog, budget: usize) -> Self {
-        Self { log, budget }
+        Self {
+            log,
+            budget,
+            seen_kinds: std::collections::BTreeSet::new(),
+        }
     }
+}
+
+/// Compact one-line summary of a prop list: every key, plus any string value
+/// (clipped) so a node's text and its carrying key are visible without dumping
+/// opaque numeric props.
+fn summarize_props(props: &[(u16, moth_wire::tlv::Tlv)]) -> String {
+    let keys: Vec<String> = props.iter().map(|(k, _)| k.to_string()).collect();
+    let strings = prop_strings(props);
+    format!(
+        "keys=[{}]{}",
+        keys.join(","),
+        if strings.is_empty() {
+            String::new()
+        } else {
+            format!(" str={{{}}}", strings.join(" "))
+        }
+    )
+}
+
+/// `key="clipped value"` for each non-empty string prop (≤40 chars).
+fn prop_strings(props: &[(u16, moth_wire::tlv::Tlv)]) -> Vec<String> {
+    props
+        .iter()
+        .filter_map(|(k, v)| match v {
+            moth_wire::tlv::Tlv::Str(s) if !s.is_empty() => {
+                let clipped: String = s.chars().take(40).collect();
+                Some(format!("{k}={clipped:?}"))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 impl Sink for UiProbe {
@@ -775,28 +813,40 @@ impl Sink for UiProbe {
                 break;
             }
             match op {
+                // Log the first node of each kind (so the `text`/switch/button
+                // templates surface, not just containers) and any node that
+                // already carries visible text.
                 moth_ui::batch::Op::CreateNode { node, kind, props } => {
-                    let strings: Vec<String> = props
+                    let first_of_kind = self.seen_kinds.insert(kind.clone());
+                    let has_text = props
                         .iter()
-                        .filter_map(|(k, v)| match v {
-                            moth_wire::tlv::Tlv::Str(s) if !s.is_empty() => {
-                                Some(format!("{k}={s:?}"))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    // Log container kinds always (to find a mount point) and any
-                    // node that carries visible text (template + labels).
-                    let structural = matches!(
-                        kind.as_str(),
-                        "sheet" | "scroll" | "modal" | "stack" | "view"
-                    );
-                    if !strings.is_empty() || structural {
+                        .any(|(_, v)| matches!(v, moth_wire::tlv::Tlv::Str(s) if !s.is_empty()));
+                    if first_of_kind || has_text {
                         self.log.push(format!(
                             "ui: create #{node} kind={kind} {}",
-                            strings.join(" ")
+                            summarize_props(props)
                         ));
                         self.budget -= 1;
+                    }
+                }
+                // Row titles/labels are set here, after the node is created —
+                // this is where the settings text actually travels.
+                moth_ui::batch::Op::SetNode { node, props } => {
+                    let strings = prop_strings(props);
+                    if !strings.is_empty() {
+                        self.log
+                            .push(format!("ui: set #{node} {}", strings.join(" ")));
+                        self.budget -= 1;
+                    }
+                }
+                moth_ui::batch::Op::SetNodeObject { node, value } => {
+                    if let moth_wire::tlv::Tlv::Object(fields) = value {
+                        let strings = prop_strings(fields);
+                        if !strings.is_empty() {
+                            self.log
+                                .push(format!("ui: setobj #{node} {}", strings.join(" ")));
+                            self.budget -= 1;
+                        }
                     }
                 }
                 moth_ui::batch::Op::NodeList(ids) => {
@@ -808,7 +858,7 @@ impl Sink for UiProbe {
                     ));
                     self.budget -= 1;
                 }
-                _ => {}
+                moth_ui::batch::Op::Numeric(_) => {}
             }
         }
         Action::Pass // observe-only
@@ -1320,7 +1370,21 @@ mod tests {
                     kind: "scroll".to_owned(),
                     props: vec![],
                 },
-                Op::NodeList(vec![7, 8]),
+                // A second text node with NO string prop at creation: it must
+                // still surface as the first example of its kind would — but
+                // "text" is already seen, so it is skipped here and its label
+                // arrives via SetNode below.
+                Op::CreateNode {
+                    node: 9,
+                    kind: "text".to_owned(),
+                    props: vec![(12, Tlv::U32(1))],
+                },
+                // Row title set after creation — the real settings path.
+                Op::SetNode {
+                    node: 9,
+                    props: vec![(200, Tlv::Str("Appearance".to_owned())), (5, Tlv::True)],
+                },
+                Op::NodeList(vec![7, 8, 9]),
             ],
             truncated: false,
         };
@@ -1332,6 +1396,7 @@ mod tests {
         let mut probe = UiProbe::new(log.clone(), 600);
         assert!(matches!(probe.on_frame(&frame), Action::Pass));
         let lines = log.snapshot();
+        // First node of each kind is logged (template discovery), with its text.
         assert!(
             lines
                 .iter()
@@ -1339,8 +1404,17 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("kind=scroll")), "{lines:?}");
+        // The common kind ("text") is logged once: node #9's creation is not.
+        assert!(!lines.iter().any(|l| l.contains("create #9")), "{lines:?}");
+        // ...but its label, set via SetNode, is captured.
         assert!(
-            lines.iter().any(|l| l.contains("children n=2")),
+            lines
+                .iter()
+                .any(|l| l.contains("set #9") && l.contains("Appearance")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("children n=3")),
             "{lines:?}"
         );
     }
