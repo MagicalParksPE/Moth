@@ -1017,38 +1017,49 @@ impl SettingsLabelSink {
 /// reflects this into a view's `accessibilityIdentifier` — the handle the
 /// UIKit tap observer reads. Setting it on a Moth-owned row is how that row
 /// becomes recognisable at tap time.
+/// Phoenix property key `accessibilityId` (confirmed by decoding the build's
+/// property-name table — the index of `"accessibilityId"` in it). The host
+/// reflects this into a view's `accessibilityIdentifier`, which the UIKit tap
+/// observer reads. Setting it on a row is how that row becomes routable.
 const PROP_IDENT: u16 = 9;
+/// Phoenix property key `accessibilityLabel` (key 11). Used to find the *row*
+/// node to tag: the tappable row carries the label, while its inner value/text
+/// node carries [`PROP_TEXT`]. Tagging the value node is useless — the row's
+/// own id shadows it during the observer's hit-walk — so we match the row by
+/// its label.
+const PROP_A11Y_LABEL: u16 = 11;
 
-/// Stamps a Moth identifier onto the node that currently carries
-/// `PROP_TEXT == anchor`, by setting [`PROP_IDENT`] (key 9) on that same node.
-/// Paired with [`SettingsLabelSink`] (which relabels the anchor's visible text
-/// to "Moth"), this gives a real, visible, tappable row a `moth.*` identifier —
-/// both the confirmation that key 9 feeds `accessibilityIdentifier` and the
-/// first routable Moth row. Install it *before* the label sink so it still sees
-/// the original anchor text.
+/// Overwrites the `accessibilityId` (key 9) of the **row** whose
+/// `accessibilityLabel` (key 11) contains `anchor_label`, setting it to a Moth
+/// identifier. The row is the node the observer reaches when any point inside
+/// it is tapped, so tagging it (not its inner text node) is what makes a tap
+/// route to a Moth action. Paired with [`SettingsLabelSink`] for the visible
+/// "Moth" relabel.
 pub struct IdentifierStamp {
     log: RingLog,
-    anchor: String,
+    anchor_label: String,
     identifier: String,
     total: u32,
 }
 
 impl IdentifierStamp {
     #[must_use]
-    pub fn new(log: RingLog, anchor: String, identifier: String) -> Self {
+    pub fn new(log: RingLog, anchor_label: String, identifier: String) -> Self {
         Self {
             log,
-            anchor,
+            anchor_label,
             identifier,
             total: 0,
         }
     }
 
-    /// If `props` belongs to the anchor node (carries `PROP_TEXT == anchor`),
-    /// set its [`PROP_IDENT`] to the Moth identifier (adding the key if absent).
+    /// If `props` belongs to the anchor row (its `PROP_A11Y_LABEL` contains
+    /// `anchor_label`), set its [`PROP_IDENT`] to the Moth identifier (adding
+    /// the key if absent).
     fn stamp(&self, props: &mut Vec<(u16, moth_wire::tlv::Tlv)>, changed: &mut u32) {
         let is_anchor = props.iter().any(|(k, v)| {
-            *k == PROP_TEXT && matches!(v, moth_wire::tlv::Tlv::Str(s) if *s == self.anchor)
+            *k == PROP_A11Y_LABEL
+                && matches!(v, moth_wire::tlv::Tlv::Str(s) if s.contains(&self.anchor_label))
         });
         if !is_anchor {
             return;
@@ -1092,8 +1103,8 @@ impl Sink for IdentifierStamp {
         let out = moth_ui::batch::encode_batch(&batch);
         self.total += changed;
         self.log.push(format!(
-            "identifier-stamp: tagged {:?} with id={:?} ({changed}, total {})",
-            self.anchor, self.identifier, self.total
+            "identifier-stamp: tagged row {:?} with id={:?} ({changed}, total {})",
+            self.anchor_label, self.identifier, self.total
         ));
         Action::Replace(out)
     }
@@ -2036,38 +2047,42 @@ mod tests {
     }
 
     #[test]
-    fn identifier_stamp_tags_anchor_node_with_key9() {
+    fn identifier_stamp_tags_anchor_row_with_key9() {
         use moth_wire::tlv::Tlv;
         let frame = Frame {
             direction: Direction::GuestToHost,
             bytes: moth_ui::batch::encode_ops(&[
-                // The anchor row (carries the anchor text on key 499).
+                // The anchor row, identified by its accessibilityLabel (key 11).
                 moth_ui::batch::Op::SetNode {
-                    node: 1059,
-                    props: vec![(PROP_TEXT, Tlv::Str("All good".to_owned()))],
+                    node: 1196,
+                    props: vec![(
+                        PROP_A11Y_LABEL,
+                        Tlv::Str("Account Standing, All good".to_owned()),
+                    )],
                 },
                 // An unrelated row — must not be tagged.
                 moth_ui::batch::Op::SetNode {
-                    node: 1060,
-                    props: vec![(PROP_TEXT, Tlv::Str("Leave me".to_owned()))],
+                    node: 1200,
+                    props: vec![(PROP_A11Y_LABEL, Tlv::Str("Devices".to_owned()))],
                 },
             ]),
         };
         let mut c = SinkChain::new();
         c.install(Box::new(IdentifierStamp::new(
             RingLog::new(4),
-            "All good".to_owned(),
+            "Account Standing".to_owned(),
             "moth.open".to_owned(),
         )));
         let out = c.run(frame).expect("not dropped");
         let back = moth_ui::batch::decode_batch(&out.bytes).unwrap();
-        // Anchor node gains key 9 = the moth identifier.
+        // Anchor row gains key 9 = the moth identifier (matched on a substring
+        // of its label, so the ", All good" suffix doesn't matter).
         let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[0] else {
             panic!();
         };
         let id = props.iter().find(|(k, _)| *k == PROP_IDENT);
         assert_eq!(id.map(|(_, v)| v), Some(&Tlv::Str("moth.open".to_owned())));
-        // Unrelated node is untouched (no key 9 added).
+        // Unrelated row is untouched (no key 9 added).
         let moth_ui::batch::Op::SetNode { props, .. } = &back.ops[1] else {
             panic!();
         };
@@ -2082,15 +2097,18 @@ mod tests {
             bytes: moth_ui::batch::encode_ops(&[moth_ui::batch::Op::SetNode {
                 node: 1,
                 props: vec![
-                    (PROP_IDENT, Tlv::Str("discord.row".to_owned())),
-                    (PROP_TEXT, Tlv::Str("All good".to_owned())),
+                    (PROP_IDENT, Tlv::Str("Account Standing".to_owned())),
+                    (
+                        PROP_A11Y_LABEL,
+                        Tlv::Str("Account Standing, All good".to_owned()),
+                    ),
                 ],
             }]),
         };
         let mut c = SinkChain::new();
         c.install(Box::new(IdentifierStamp::new(
             RingLog::new(4),
-            "All good".to_owned(),
+            "Account Standing".to_owned(),
             "moth.open".to_owned(),
         )));
         let out = c.run(frame).expect("not dropped");
