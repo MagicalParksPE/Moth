@@ -816,6 +816,85 @@ impl Sink for ThemeSink {
     }
 }
 
+/// Recon for the native plugin toggle (M5): Phoenix persists a settings change
+/// by re-sending the whole `user_settings_proto` (op `0x16`, ~16 KB), so a
+/// single toggle's field is buried and the bridge log truncates the frame. This
+/// sink keeps the previous proto and logs only the **changed byte range** of
+/// each new one — small enough to log, and enough to read the toggled field's
+/// name (proto field names are ASCII). It diffs the payload (past the 16-byte
+/// header), so the per-frame sequence number never shows as a diff. Observe-only.
+pub struct SettingsDiffProbe {
+    log: RingLog,
+    prev: Option<Vec<u8>>,
+    budget: usize,
+}
+
+impl SettingsDiffProbe {
+    #[must_use]
+    pub fn new(log: RingLog, budget: usize) -> Self {
+        Self {
+            log,
+            prev: None,
+            budget,
+        }
+    }
+}
+
+/// The half-open range `[first, end)` in `b` that differs from `a`, or `None` if
+/// they are identical. Trims the common prefix and common suffix so the window
+/// is just the change.
+fn diff_range(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    let n = a.len().min(b.len());
+    let first = (0..n).find(|&i| a[i] != b[i]);
+    let first = match first {
+        Some(f) => f,
+        None if a.len() == b.len() => return None,
+        None => n, // common up to the shorter; the tail of the longer is the change
+    };
+    // Common suffix length, not overlapping the prefix.
+    let mut k = 0;
+    while k < n - first && a[a.len() - 1 - k] == b[b.len() - 1 - k] {
+        k += 1;
+    }
+    let end = b.len() - k;
+    Some((first, end.max(first + 1)))
+}
+
+impl Sink for SettingsDiffProbe {
+    fn name(&self) -> &str {
+        "settings-diff"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        if self.budget == 0 || frame.header().and_then(|h| h.opcode) != Some(0x16) {
+            return Action::Pass;
+        }
+        let payload = frame.payload().to_vec();
+        if let Some(prev) = self.prev.take() {
+            if let Some((start, end)) = diff_range(&prev, &payload) {
+                let ascii: String = payload[start..end.min(payload.len())]
+                    .iter()
+                    .take(80)
+                    .map(|&b| {
+                        if b.is_ascii_graphic() || b == b' ' {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                self.log.push(format!(
+                    "settings-diff: @{start:#x} len={} :: {ascii}",
+                    end - start
+                ));
+                self.budget -= 1;
+            }
+        }
+        self.prev = Some(payload);
+        Action::Pass
+    }
+}
+
 /// Node property key observed to carry a node's visible text value (e.g.
 /// `"All good"`, `"Block"`). Phoenix has no `text` node kind — text is a string
 /// prop on a `view`.
@@ -1455,6 +1534,20 @@ mod tests {
         };
         assert_eq!(props[0].1, Tlv::I64(0xff8a_2be2), "listed color remapped");
         assert_eq!(props[1].1, Tlv::I64(0xff10_1010), "unlisted color kept");
+    }
+
+    #[test]
+    fn diff_range_isolates_the_change() {
+        // Same-length change in the middle.
+        let a = b"meta....friend_source=all....tail";
+        let b = b"meta....friend_source=off....tail";
+        let (s, e) = super::diff_range(a, b).unwrap();
+        assert_eq!(&b[s..e], b"off" as &[u8], "s={s} e={e}");
+        // Identical -> None.
+        assert_eq!(super::diff_range(a, a), None);
+        // Grown tail.
+        let (s2, e2) = super::diff_range(b"abc", b"abcDEF").unwrap();
+        assert_eq!((s2, e2), (3, 6));
     }
 
     #[test]
