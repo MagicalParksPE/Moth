@@ -69,6 +69,14 @@ pub fn boot() {
     // live view traffic before Moth emits its own UI.
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::BatchRoundtrip::new(log.clone())));
+    // M5 toggle recon: log only the changed range of each settings-proto write
+    // (op 0x16), so the field a native toggle flips can be read and pinned from
+    // an on-device capture (toggle one switch off→on→off in Settings).
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::SettingsDiffProbe::new(
+        log.clone(),
+        64,
+    )));
     // M7 themes: apply colour remaps from any theme on disk
     // (Documents/moth/themes/<id>/colors). If a theme is present it supersedes
     // the M5 demo tint; otherwise the tint runs as the first-Moth-change proof.
