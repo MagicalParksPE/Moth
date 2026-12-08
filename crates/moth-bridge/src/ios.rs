@@ -134,49 +134,86 @@ unsafe fn unprotect(addr: usize, len: usize) -> i32 {
 /// loaded (the process lifetime).
 pub unsafe fn locate_slots() -> Result<Slots, &'static str> {
     let base = find_image("PhoenixFatClient").ok_or("PhoenixFatClient not loaded")?;
-    let text_len = text_vmsize(base).ok_or("no __TEXT in PhoenixFatClient")?;
-    let text = core::slice::from_raw_parts(base as *const u8, text_len);
-
-    let pat =
-        moth_sigscan::Pattern::parse(moth_locate::BOX_SIG).map_err(|_| "bad box signature")?;
-    let m = match pat.find_all(text).as_slice() {
-        [one] => *one,
-        [] => return Err("bridge box signature not found"),
-        _ => return Err("bridge box signature not unique"),
-    };
-
-    // On the mapped image the adrp PC is base-relative, so passing the runtime
-    // PC yields the mapped vtable address directly (adrp is PC-relative; the
-    // image base is page-aligned).
-    let host_at = m + moth_locate::HOST_ADRP_AT;
-    let guest_at = m + moth_locate::GUEST_ADRP_AT;
-    let host_vtable = moth_locate::decode_adrp_add(text, host_at, (base + host_at) as u64)
-        .ok_or("host vtable adrp/add")? as usize;
-    let guest_vtable = moth_locate::decode_adrp_add(text, guest_at, (base + guest_at) as u64)
-        .ok_or("guest vtable adrp/add")? as usize;
-
-    // Bounds-check before any dereference: a wrong decode must never fault the
-    // host process. The vtables live in a mapped data segment within the image.
-    let img_end = base + image_vmsize(base).unwrap_or(text_len);
-    if guest_vtable < base
-        || guest_vtable + 0x18 > img_end
-        || host_vtable < base
-        || host_vtable + 0x18 > img_end
-    {
-        return Err("decoded vtable address out of image bounds");
-    }
-
-    // Light shape check (Rust vtable size/align sentinels) before swapping.
-    if *((guest_vtable + 0x08) as *const u64) != 0x18
-        || *((guest_vtable + 0x10) as *const u64) != 0x08
-    {
-        return Err("guest vtable shape check failed");
-    }
-
+    let img = MemImage::new(base).ok_or("PhoenixFatClient segments unreadable")?;
+    // Every read inside the locator is bounds-checked by `MemImage` against the
+    // mapped image, so a wrong decode returns an error rather than faulting.
+    let layout = moth_locate::locate_image(&img).map_err(|_| "bridge locate failed")?;
     Ok(Slots {
-        dispatch_slot: (guest_vtable + moth_locate::DISPATCH_OFF) as *mut usize,
-        call_slot: (host_vtable + moth_locate::CALL_OFF) as *mut usize,
+        dispatch_slot: (layout.guest_vtable as usize + layout.dispatch_off) as *mut usize,
+        call_slot: (layout.host_vtable as usize + layout.call_off) as *mut usize,
     })
+}
+
+/// Live-memory [`moth_locate::Image`] over the mapped `PhoenixFatClient`. The
+/// image is loaded at `base`; file virtual addresses map to `base + va`, so the
+/// `__TEXT` vmaddr we report is `base` itself. Every read is bounds-checked to
+/// the mapped image extent so a mis-decode can never fault the host process.
+struct MemImage {
+    base: usize,
+    img_end: usize,
+    text_len: usize,
+    dc_start: u64,
+    dc_len: u64,
+}
+
+impl MemImage {
+    unsafe fn new(base: usize) -> Option<Self> {
+        let text_len = text_vmsize(base)?;
+        let img_end = base + image_vmsize(base).unwrap_or(text_len);
+        let (dc_vmaddr, dc_vmsize) = seg_range(base, b"__DATA_CONST\0")?;
+        Some(Self {
+            base,
+            img_end,
+            text_len,
+            dc_start: base as u64 + dc_vmaddr,
+            dc_len: dc_vmsize,
+        })
+    }
+}
+
+impl moth_locate::Image for MemImage {
+    fn text(&self) -> (&[u8], u64) {
+        // Safe: __TEXT is mapped for the image (process) lifetime.
+        let s = unsafe { core::slice::from_raw_parts(self.base as *const u8, self.text_len) };
+        (s, self.base as u64)
+    }
+    fn read_u64(&self, va: u64) -> Option<u64> {
+        let a = va as usize;
+        if a >= self.base && a.checked_add(8)? <= self.img_end {
+            Some(unsafe { core::ptr::read_unaligned(a as *const u64) })
+        } else {
+            None
+        }
+    }
+    fn is_code(&self, va: u64) -> bool {
+        let a = va as usize;
+        a >= self.base && a < self.base + self.text_len
+    }
+    fn data_const(&self) -> Option<(u64, u64)> {
+        Some((self.dc_start, self.dc_len))
+    }
+}
+
+/// Read a named segment's `(vmaddr, vmsize)` from a mapped mach_header.
+unsafe fn seg_range(base: usize, name: &[u8]) -> Option<(u64, u64)> {
+    let hdr = base as *const u8;
+    let rd32 = |off: usize| core::ptr::read_unaligned(hdr.add(off).cast::<u32>());
+    let ncmds = rd32(16);
+    let mut cursor = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd32(cursor);
+        let sz = rd32(cursor + 4) as usize;
+        if cmd == 0x19 {
+            let nm = core::slice::from_raw_parts(hdr.add(cursor + 8), 16);
+            if nm.starts_with(name) {
+                let vmaddr = core::ptr::read_unaligned(hdr.add(cursor + 24).cast::<u64>());
+                let vmsize = core::ptr::read_unaligned(hdr.add(cursor + 32).cast::<u64>());
+                return Some((vmaddr, vmsize));
+            }
+        }
+        cursor += sz;
+    }
+    None
 }
 
 /// Find a loaded image whose path contains `needle`; returns its page-aligned
@@ -254,66 +291,35 @@ pub unsafe fn locate_report() -> String {
         None => return "locate: PhoenixFatClient not loaded".into(),
     };
     let _ = writeln!(out, "locate: image base={base:#x}");
-    let Some(text_len) = text_vmsize(base) else {
-        out.push_str("locate: no __TEXT segment");
+    let Some(img) = MemImage::new(base) else {
+        out.push_str("locate: segments unreadable (no __TEXT/__DATA_CONST)");
         return out;
     };
-    let img_end = base + image_vmsize(base).unwrap_or(text_len);
-    let text = core::slice::from_raw_parts(base as *const u8, text_len);
-    let pat = match moth_sigscan::Pattern::parse(moth_locate::BOX_SIG) {
-        Ok(p) => p,
-        Err(_) => {
-            out.push_str("locate: bad box signature");
-            return out;
+    // Structural locate: host via the unique forwarding thunk, guest via the
+    // x8 co-reference. Every read is bounds-checked inside MemImage.
+    match moth_locate::locate_image(&img) {
+        Ok(b) => {
+            let dispatch = b.guest_vtable as usize + b.dispatch_off;
+            let call = b.host_vtable as usize + b.call_off;
+            let _ = writeln!(
+                out,
+                "locate: host_vtable={:#x} guest_vtable={:#x}",
+                b.host_vtable, b.guest_vtable
+            );
+            let _ = writeln!(
+                out,
+                "locate: dispatch_slot={dispatch:#x} call_slot={call:#x}"
+            );
+            let _ = write!(
+                out,
+                "locate: dispatch_target={:#x} call_target={:#x} — OK",
+                b.dispatch_target, b.call_target
+            );
         }
-    };
-    let hits = pat.find_all(text);
-    let _ = writeln!(out, "locate: box-sig hits={}", hits.len());
-    if hits.len() != 1 {
-        out.push_str("locate: need exactly one hit — aborting (no decode)");
-        return out;
-    }
-    let m = hits[0];
-    let host_at = m + moth_locate::HOST_ADRP_AT;
-    let guest_at = m + moth_locate::GUEST_ADRP_AT;
-    let _ = writeln!(out, "locate: match @ __TEXT+{m:#x}");
-    let host_vt = moth_locate::decode_adrp_add(text, host_at, (base + host_at) as u64);
-    let guest_vt = moth_locate::decode_adrp_add(text, guest_at, (base + guest_at) as u64);
-    let (Some(host_vt), Some(guest_vt)) = (host_vt, guest_vt) else {
-        out.push_str("locate: adrp/add decode failed");
-        return out;
-    };
-    let (host_vt, guest_vt) = (host_vt as usize, guest_vt as usize);
-    let dispatch = guest_vt + moth_locate::DISPATCH_OFF;
-    let call = host_vt + moth_locate::CALL_OFF;
-    let _ = writeln!(
-        out,
-        "locate: host_vtable={host_vt:#x} guest_vtable={guest_vt:#x}"
-    );
-    let _ = writeln!(
-        out,
-        "locate: dispatch_slot={dispatch:#x} call_slot={call:#x} delta={:#x} (want 0x2860)",
-        dispatch.wrapping_sub(call)
-    );
-    let in_img = |a: usize| a >= base && a + 0x18 <= img_end;
-    if !in_img(guest_vt) || !in_img(host_vt) {
-        let _ = writeln!(
-            out,
-            "locate: vtable out of image bounds [{base:#x},{img_end:#x}) — not dereferencing"
-        );
-        return out;
-    }
-    let size = *((guest_vt + 0x08) as *const u64);
-    let align = *((guest_vt + 0x10) as *const u64);
-    let _ = write!(
-        out,
-        "locate: guest shape size={size:#x} align={align:#x} -> {}",
-        if size == 0x18 && align == 0x08 {
-            "OK, slots look valid"
-        } else {
-            "SHAPE MISMATCH"
+        Err(e) => {
+            let _ = write!(out, "locate: failed — {e}");
         }
-    );
+    }
     out
 }
 

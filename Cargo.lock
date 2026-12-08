@@ -231,7 +231,6 @@ dependencies = [
  "moth-api",
  "moth-locate",
  "moth-runtime",
- "moth-sigscan",
  "moth-ui",
  "moth-wire",
 ]
@@ -258,7 +257,6 @@ dependencies = [
 name = "moth-locate"
 version = "0.0.0"
 dependencies = [
- "moth-sigscan",
  "thiserror",
 ]
 
