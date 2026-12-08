@@ -70,6 +70,19 @@ pub fn boot() {
     // text-node template can be read from an on-device capture (open Settings).
     #[cfg(feature = "bridge")]
     moth_bridge::install_sink(Box::new(moth_bridge::UiProbe::new(log.clone(), 600)));
+    // Native-settings recon (step 1): taps and other view events arrive
+    // host→guest with no opcode — a direction no other sink watches. Log small
+    // inbound frames (not bulk gateway data) as hex + ASCII + candidate node
+    // ids, so we can learn whether a tap names the node that was hit. If it
+    // does, an injected Moth row can be recognised by its id and acted on with
+    // no JS handler. (Tap a few known Settings rows to capture the shape.)
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::ViewEventProbe::new(
+        log.clone(),
+        40,
+        160,
+        96,
+    )));
     // M5 proof: round-trip UI-op batches through decode→encode→Replace. Byte-
     // exact, so the UI is unchanged; confirms the batch encoder is faithful on
     // live view traffic before Moth emits its own UI.

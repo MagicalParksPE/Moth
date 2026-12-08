@@ -1066,6 +1066,12 @@ pub struct UiProbe {
     /// Kinds already logged, so each node kind is shown once (the first example
     /// is the template) without re-logging every node of a common kind.
     seen_kinds: std::collections::BTreeSet<String>,
+    /// Id of the most recent node touched (`CreateNode`/`SetNode`/
+    /// `SetNodeObject`) within the current batch. `NodeList` carries no owner on
+    /// the wire — attachment is positional — so logging it alongside the
+    /// preceding node id tests the "children attach to the previous node"
+    /// hypothesis and names the container a Moth row would splice into.
+    last_node: Option<u32>,
 }
 
 impl UiProbe {
@@ -1075,6 +1081,7 @@ impl UiProbe {
             log,
             budget,
             seen_kinds: std::collections::BTreeSet::new(),
+            last_node: None,
         }
     }
 }
@@ -1122,6 +1129,10 @@ impl Sink for UiProbe {
         let Some(batch) = moth_ui::batch::decode_batch(&frame.bytes) else {
             return Action::Pass;
         };
+        // Owner tracking is per-batch: a `NodeList`'s owner is the node most
+        // recently referenced *in the same batch*, never one bled in from a
+        // previous frame.
+        self.last_node = None;
         for op in &batch.ops {
             if self.budget == 0 {
                 break;
@@ -1131,6 +1142,7 @@ impl Sink for UiProbe {
                 // templates surface, not just containers) and any node that
                 // already carries visible text.
                 moth_ui::batch::Op::CreateNode { node, kind, props } => {
+                    self.last_node = Some(*node);
                     let first_of_kind = self.seen_kinds.insert(kind.clone());
                     let has_text = props
                         .iter()
@@ -1146,6 +1158,7 @@ impl Sink for UiProbe {
                 // Row titles/labels are set here, after the node is created —
                 // this is where the settings text actually travels.
                 moth_ui::batch::Op::SetNode { node, props } => {
+                    self.last_node = Some(*node);
                     let strings = prop_strings(props);
                     if !strings.is_empty() {
                         self.log
@@ -1154,6 +1167,7 @@ impl Sink for UiProbe {
                     }
                 }
                 moth_ui::batch::Op::SetNodeObject { node, value } => {
+                    self.last_node = Some(*node);
                     if let moth_wire::tlv::Tlv::Object(fields) = value {
                         let strings = prop_strings(fields);
                         if !strings.is_empty() {
@@ -1165,8 +1179,11 @@ impl Sink for UiProbe {
                 }
                 moth_ui::batch::Op::NodeList(ids) => {
                     let head: Vec<u32> = ids.iter().take(12).copied().collect();
+                    let owner = self
+                        .last_node
+                        .map_or_else(|| "?".to_string(), |n| format!("#{n}"));
                     self.log.push(format!(
-                        "ui: children n={} ids={head:?}{}",
+                        "ui: children owner={owner} n={} ids={head:?}{}",
                         ids.len(),
                         if ids.len() > 12 { " …" } else { "" }
                     ));
@@ -1176,6 +1193,114 @@ impl Sink for UiProbe {
             }
         }
         Action::Pass // observe-only
+    }
+}
+
+/// Candidate node ids embedded in a frame: every little-endian `u32` word in a
+/// plausible id range (non-zero, below `MAX_PLAUSIBLE_ID`), scanned at every
+/// byte offset so unaligned fields are not missed. Deduped, capped, in order of
+/// first appearance. Cross-reference these against the ids [`UiProbe`] logs to
+/// learn whether a view event names the node that was tapped.
+const MAX_PLAUSIBLE_ID: u32 = 0x0010_0000;
+
+fn candidate_ids(bytes: &[u8], cap: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if bytes.len() < 4 {
+        return out;
+    }
+    for w in bytes.windows(4) {
+        let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        if v != 0 && v < MAX_PLAUSIBLE_ID && !out.contains(&v) {
+            out.push(v);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Recon probe for **inbound view events** (M-settings, step 1). Taps and other
+/// view/host events arrive host→guest (see [`Direction::HostToGuest`]) as
+/// host-call frames with no channel opcode — a direction no other sink watches,
+/// since every existing probe is guest→host. To draw a native Moth settings
+/// section we must know whether a tap names the node that was hit: if it does,
+/// an injected interactive row can be recognised by its id and acted on with no
+/// JS handler (the same watch-and-react shape that drove the toggle hijack).
+///
+/// That same direction also carries bulk dispatched gateway data (presence,
+/// typing, message payloads), which would flood the ring, so this logs only
+/// *small* frames (`payload <= max_payload`): a gesture event is a handful of
+/// bytes, a gateway blob is not. For each kept frame it dumps the whole frame
+/// (header included — the host header's 12 "reserved" bytes are a candidate
+/// home for the node id) as hex + printable ASCII, plus the candidate ids.
+/// `budget` bounds total lines. Observe-only; it never rewrites or drops a
+/// frame — the dispatch path is the host's hot path and mutating it is unsafe
+/// during recon.
+pub struct ViewEventProbe {
+    log: RingLog,
+    budget: usize,
+    /// Only frames whose payload is at most this many bytes are logged, biasing
+    /// capture toward compact UI events and away from gateway data.
+    max_payload: usize,
+    /// How many leading bytes of the frame to render.
+    max_dump: usize,
+}
+
+impl ViewEventProbe {
+    #[must_use]
+    pub fn new(log: RingLog, budget: usize, max_payload: usize, max_dump: usize) -> Self {
+        Self {
+            log,
+            budget,
+            max_payload,
+            max_dump,
+        }
+    }
+}
+
+impl Sink for ViewEventProbe {
+    fn name(&self) -> &str {
+        "view-event-probe"
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Action {
+        // Cheap gates first: this runs on every host→guest dispatch.
+        if self.budget == 0 || frame.direction != Direction::HostToGuest {
+            return Action::Pass;
+        }
+        let Some(h) = frame.header() else {
+            return Action::Pass; // not a recognised host→guest envelope
+        };
+        let payload = frame.payload();
+        if payload.len() > self.max_payload {
+            return Action::Pass; // gateway blob, not a view event
+        }
+        let n = frame.bytes.len().min(self.max_dump);
+        let hex: String = frame.bytes[..n]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = frame.bytes[..n]
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        let ids = candidate_ids(frame.bytes.as_slice(), 10);
+        self.log.push(format!(
+            "view-event dlen={} plen={} ids={ids:?} :: {ascii} | {hex}{}",
+            h.declared_len,
+            payload.len(),
+            if frame.bytes.len() > n { " …" } else { "" },
+        ));
+        self.budget -= 1;
+        Action::Pass // observe-only; never mutate the dispatch path
     }
 }
 
@@ -1948,8 +2073,10 @@ mod tests {
                 .any(|l| l.contains("set #9") && l.contains("Appearance")),
             "{lines:?}"
         );
+        // The child list names its owner (the preceding node, #9) so the
+        // settings container to splice into is identifiable.
         assert!(
-            lines.iter().any(|l| l.contains("children n=3")),
+            lines.iter().any(|l| l.contains("children owner=#9 n=3")),
             "{lines:?}"
         );
     }
@@ -2020,5 +2147,92 @@ mod tests {
         assert!(!MethodTap::new(log.clone(), 0x34)
             .on(Direction::HostToGuest)
             .matches(&account_frame()));
+    }
+
+    /// Build a host→guest frame: tag `4`, 12 reserved bytes, `declared_len`,
+    /// then payload (see `BridgeHeader`).
+    fn hg_frame(reserved: [u8; 12], payload: &[u8]) -> Frame {
+        let mut bytes = vec![4u8, 0, 0, 0];
+        bytes.extend_from_slice(&reserved);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        Frame {
+            direction: Direction::HostToGuest,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn candidate_ids_scans_unaligned_and_dedupes() {
+        // id 0x1302 at an unaligned offset, 0 skipped, a huge word skipped,
+        // and a repeat deduped.
+        let mut buf = vec![0xffu8]; // offset 1 start → unaligned
+        buf.extend_from_slice(&0x1302u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // zero → skipped
+        buf.extend_from_slice(&0xdead_beefu32.to_le_bytes()); // too big → skipped
+        buf.extend_from_slice(&0x1302u32.to_le_bytes()); // repeat → deduped
+        let ids = candidate_ids(&buf, 10);
+        assert!(ids.contains(&0x1302));
+        assert!(!ids.contains(&0));
+        assert!(!ids.contains(&0xdead_beef));
+        assert_eq!(ids.iter().filter(|&&v| v == 0x1302).count(), 1);
+    }
+
+    #[test]
+    fn view_event_probe_logs_small_inbound_and_surfaces_ids() {
+        let log = RingLog::new(8);
+        let mut p = ViewEventProbe::new(log.clone(), 16, 160, 64);
+        // A compact tap-like event naming node 0x1302.
+        let payload = 0x1302u32.to_le_bytes();
+        assert!(matches!(
+            p.on_frame(&hg_frame([0; 12], &payload)),
+            Action::Pass
+        ));
+        let line = &log.snapshot()[0];
+        assert!(line.contains("view-event"), "got: {line}");
+        assert!(line.contains("4866"), "id not surfaced: {line}"); // 0x1302
+    }
+
+    #[test]
+    fn view_event_probe_skips_large_payloads_and_outbound() {
+        let log = RingLog::new(8);
+        let mut p = ViewEventProbe::new(log.clone(), 16, 32, 64);
+        // Too-large payload (gateway blob) → skipped.
+        let big = vec![7u8; 64];
+        assert!(matches!(p.on_frame(&hg_frame([0; 12], &big)), Action::Pass));
+        // Outbound frame, even if small → skipped (wrong direction).
+        let out = Frame {
+            direction: Direction::GuestToHost,
+            bytes: vec![1, 0, 0x2b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3],
+        };
+        assert!(matches!(p.on_frame(&out), Action::Pass));
+        assert!(log.snapshot().is_empty(), "nothing should have been logged");
+    }
+
+    #[test]
+    fn ui_probe_names_nodelist_owner() {
+        use moth_ui::batch::{encode_ops, Op};
+        use moth_wire::tlv::Tlv;
+        let log = RingLog::new(8);
+        let mut p = UiProbe::new(log.clone(), 16);
+        // A scroll container, then its child list: the list's owner is #500.
+        let bytes = encode_ops(&[
+            Op::CreateNode {
+                node: 500,
+                kind: "scroll".to_owned(),
+                props: vec![(PROP_TEXT, Tlv::Str("Settings".to_owned()))],
+            },
+            Op::NodeList(vec![501, 502, 503]),
+        ]);
+        p.on_frame(&Frame {
+            direction: Direction::GuestToHost,
+            bytes,
+        });
+        let children = log
+            .snapshot()
+            .into_iter()
+            .find(|l| l.contains("children"))
+            .expect("a children line");
+        assert!(children.contains("owner=#500"), "got: {children}");
     }
 }
