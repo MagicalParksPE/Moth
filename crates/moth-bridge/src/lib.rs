@@ -1654,6 +1654,34 @@ mod tests {
     }
 
     #[test]
+    fn plugin_toggle_matches_real_captured_bodies() {
+        // The exact bodies captured on-device for the dedicated toggle, and the
+        // exact signatures pinned in moth-loader.
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(None::<bool>));
+        let s = state.clone();
+        let mut t = PluginToggleSink::new(
+            RingLog::new(4),
+            b"\"WgQaAggB\"".to_vec(),
+            b"\"WgIaAA==\"".to_vec(),
+            Box::new(move |e| *s.lock().unwrap() = Some(e)),
+        );
+        let url = b"PATCH /users/@me/settings-proto/1";
+        t.on_frame(&frame_2b(url, br#"{"settings":"WgQaAggB"}"#));
+        assert_eq!(*state.lock().unwrap(), Some(true), "ON body enables");
+        t.on_frame(&frame_2b(url, br#"{"settings":"WgIaAA=="}"#));
+        assert_eq!(*state.lock().unwrap(), Some(false), "OFF body disables");
+        // A full-proto sync whose big base64 happens to contain WgQaAggB as a
+        // substring must NOT match — the pinned quotes anchor a complete value.
+        *state.lock().unwrap() = None;
+        t.on_frame(&frame_2b(
+            url,
+            br#"{"settings":"Yq4KWgQaAggBmorebase64=="}"#,
+        ));
+        assert_eq!(*state.lock().unwrap(), None, "substring must not match");
+    }
+
+    #[test]
     fn plugin_toggle_inert_when_unpinned() {
         use std::sync::{Arc, Mutex};
         let fired = Arc::new(Mutex::new(false));
