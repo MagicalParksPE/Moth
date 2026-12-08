@@ -22,6 +22,7 @@ export default definePlugin({
     name: "Text Replace",
     version: "0.1.0",
     author: "moth",
+    description: "Rewrite outgoing message text by rule (e.g. brb → be right back)",
     grants: ["messages"],
   },
 

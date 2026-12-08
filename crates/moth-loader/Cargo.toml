@@ -26,7 +26,7 @@ locate = ["recon", "moth-bridge/ios-bridge"]
 bridge = ["locate", "dep:moth-themes"]
 # Run real plugins on-device: `bridge` + the QuickJS plugin runtime (vendored,
 # links on the macOS runner). Installs the sample plugin as a PluginSink.
-plugins = ["bridge", "moth-bridge/plugins", "dep:moth-runtime", "dep:moth-api"]
+plugins = ["bridge", "moth-bridge/plugins", "dep:moth-runtime", "dep:moth-api", "dep:moth-catalog"]
 # `plugins` with build-time bindgen for the QuickJS FFI, so the plugin dylib
 # cross-compiles to aarch64-apple-ios. This is the feature the iOS CI build
 # uses; it requires libclang (present on the macOS runner via Xcode).
@@ -41,6 +41,7 @@ moth-macho = { workspace = true, optional = true }
 moth-runtime = { workspace = true, optional = true }
 moth-api = { workspace = true, optional = true }
 moth-themes = { workspace = true, optional = true }
+moth-catalog = { workspace = true, optional = true }
 
 # iOS-only: registers a dyld load-time constructor (__mod_init_func) so the
 # injected dylib actually runs when Discord loads it. Not needed on host.

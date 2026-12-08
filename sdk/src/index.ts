@@ -23,6 +23,8 @@ export interface PluginManifest {
   name?: string;
   version?: string;
   author?: string;
+  /** One-line summary shown in the catalog. */
+  description?: string;
   /** Capabilities the plugin needs. The user sees these as the permission list. */
   grants: Capability[];
 }

@@ -155,6 +155,27 @@ pub fn boot() {
             log.push(format!("plugins: starting {} ({})", p.id, p.version));
             moth_bridge::install_sink(Box::new(moth_bridge::PluginSink::new(log.clone(), p)));
         }
+        // Report what the catalog offers vs. what's installed (the native
+        // settings UI will drive install from here; this is read-only).
+        let catalog = moth_catalog::list(&catalog_dir(), &plugins_dir());
+        if catalog.is_empty() {
+            log.push("catalog: none (Documents/moth/catalog/ empty)");
+        } else {
+            for e in &catalog {
+                log.push(format!(
+                    "catalog: {} v{} [{}] grants={} — {}",
+                    e.id,
+                    e.version,
+                    if e.installed {
+                        "installed"
+                    } else {
+                        "available"
+                    },
+                    e.grants.join("+"),
+                    e.name
+                ));
+            }
+        }
     } else {
         log.push("plugins: disabled (moth-plugins-off.txt present)");
     }
@@ -218,6 +239,13 @@ fn plugins_dir() -> std::path::PathBuf {
 fn themes_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(format!("{home}/Documents/moth/themes"))
+}
+
+/// Where the installable plugin catalog lives: `Documents/moth/catalog/`.
+#[cfg(feature = "plugins")]
+fn catalog_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!("{home}/Documents/moth/catalog"))
 }
 
 /// Proto-delta body signatures of the relabeled toggle's ON and OFF settings
