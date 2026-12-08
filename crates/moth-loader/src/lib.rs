@@ -78,6 +78,18 @@ pub fn boot() {
         log.clone(),
         64,
     )));
+    // M5 native toggle: a relabeled Settings toggle drives the plugin
+    // kill-switch. When its settings-proto PATCH body matches TOGGLE_ON/OFF_SIG
+    // (pinned from a SettingsPatchProbe capture), flip the switch by
+    // creating/removing moth-plugins-off.txt. Inert until the signatures are
+    // pinned, so it never acts on a guessed or unrelated setting.
+    #[cfg(feature = "bridge")]
+    moth_bridge::install_sink(Box::new(moth_bridge::PluginToggleSink::new(
+        log.clone(),
+        TOGGLE_ON_SIG.to_vec(),
+        TOGGLE_OFF_SIG.to_vec(),
+        Box::new(set_plugins_enabled),
+    )));
     // M7 themes: apply colour remaps from any theme on disk
     // (Documents/moth/themes/<id>/colors). If a theme is present it supersedes
     // the M5 demo tint; otherwise the tint runs as the first-Moth-change proof.
@@ -196,6 +208,31 @@ fn plugins_dir() -> std::path::PathBuf {
 fn themes_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(format!("{home}/Documents/moth/themes"))
+}
+
+/// Proto-delta body signatures of the relabeled toggle's ON and OFF settings
+/// writes, to be pinned from a `SettingsPatchProbe` capture
+/// (`settings-patch: body …`). Empty keeps the toggle inert — it then never
+/// acts on a guessed or unrelated setting.
+#[cfg(feature = "bridge")]
+const TOGGLE_ON_SIG: &[u8] = &[];
+#[cfg(feature = "bridge")]
+const TOGGLE_OFF_SIG: &[u8] = &[];
+
+/// Flip the plugin kill-switch to match `enabled`: enabling removes
+/// `moth-plugins-off.txt`, disabling writes it. Mirrors [`plugins_enabled`].
+/// Takes effect on the next launch (plugins are wired at boot).
+#[cfg(feature = "bridge")]
+fn set_plugins_enabled(enabled: bool) {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let path = format!("{home}/Documents/moth-plugins-off.txt");
+    if enabled {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = std::fs::write(&path, b"off");
+    }
 }
 
 /// iOS launch hook (manual symbol). Prefer the auto-run [`moth_ctor`] below;
