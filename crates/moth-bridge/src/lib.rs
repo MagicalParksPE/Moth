@@ -816,81 +816,74 @@ impl Sink for ThemeSink {
     }
 }
 
-/// Recon for the native plugin toggle (M5): Phoenix persists a settings change
-/// by re-sending the whole `user_settings_proto` (op `0x16`, ~16 KB), so a
-/// single toggle's field is buried and the bridge log truncates the frame. This
-/// sink keeps the previous proto and logs only the **changed byte range** of
-/// each new one — small enough to log, and enough to read the toggled field's
-/// name (proto field names are ASCII). It diffs the payload (past the 16-byte
-/// header), so the per-frame sequence number never shows as a diff. Observe-only.
-pub struct SettingsDiffProbe {
+/// Recon for the native plugin toggle (M5): a Settings toggle tap persists via a
+/// REST `PATCH /users/@me/settings-proto/<n>` (op `0x2b`) whose **tiny body is
+/// the proto delta for just the changed field** — not the 16 KB full sync (op
+/// `0x16`). This logs that body (hex + ASCII) for any settings-proto PATCH, so
+/// one capture (toggle a switch off→on→off) reveals the field and its
+/// true/false values — enough to pin which setting a hijacked row drives.
+/// Observe-only, budget-bound.
+pub struct SettingsPatchProbe {
     log: RingLog,
-    prev: Option<Vec<u8>>,
     budget: usize,
 }
 
-impl SettingsDiffProbe {
+impl SettingsPatchProbe {
     #[must_use]
     pub fn new(log: RingLog, budget: usize) -> Self {
-        Self {
-            log,
-            prev: None,
-            budget,
-        }
+        Self { log, budget }
     }
 }
 
-/// The half-open range `[first, end)` in `b` that differs from `a`, or `None` if
-/// they are identical. Trims the common prefix and common suffix so the window
-/// is just the change.
-fn diff_range(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
-    let n = a.len().min(b.len());
-    let first = (0..n).find(|&i| a[i] != b[i]);
-    let first = match first {
-        Some(f) => f,
-        None if a.len() == b.len() => return None,
-        None => n, // common up to the shorter; the tail of the longer is the change
-    };
-    // Common suffix length, not overlapping the prefix.
-    let mut k = 0;
-    while k < n - first && a[a.len() - 1 - k] == b[b.len() - 1 - k] {
-        k += 1;
-    }
-    let end = b.len() - k;
-    Some((first, end.max(first + 1)))
+/// True if `needle` occurs anywhere in `hay`.
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-impl Sink for SettingsDiffProbe {
+impl Sink for SettingsPatchProbe {
     fn name(&self) -> &str {
-        "settings-diff"
+        "settings-patch"
     }
 
     fn on_frame(&mut self, frame: &Frame) -> Action {
-        if self.budget == 0 || frame.header().and_then(|h| h.opcode) != Some(0x16) {
+        if self.budget == 0 || frame.header().and_then(|h| h.opcode) != Some(0x2b) {
             return Action::Pass;
         }
-        let payload = frame.payload().to_vec();
-        if let Some(prev) = self.prev.take() {
-            if let Some((start, end)) = diff_range(&prev, &payload) {
-                let ascii: String = payload[start..end.min(payload.len())]
-                    .iter()
-                    .take(80)
-                    .map(|&b| {
-                        if b.is_ascii_graphic() || b == b' ' {
-                            b as char
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect();
-                self.log.push(format!(
-                    "settings-diff: @{start:#x} len={} :: {ascii}",
-                    end - start
-                ));
-                self.budget -= 1;
-            }
+        let Some(header) = frame.header() else {
+            return Action::Pass;
+        };
+        let payload = frame.payload();
+        if !contains_bytes(payload, b"/settings-proto/") {
+            return Action::Pass;
         }
-        self.prev = Some(payload);
+        // The request body is the trailing bytes past the declared descriptor
+        // object — a small proto delta for a single setting change.
+        let body = payload.get(header.declared_len as usize..).unwrap_or(&[]);
+        if body.is_empty() {
+            return Action::Pass;
+        }
+        let ascii: String = body
+            .iter()
+            .take(64)
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        let hex: String = body
+            .iter()
+            .take(64)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
+        self.log.push(format!(
+            "settings-patch: body {}b :: {ascii} | {hex}",
+            body.len()
+        ));
+        self.budget -= 1;
         Action::Pass
     }
 }
@@ -1537,17 +1530,39 @@ mod tests {
     }
 
     #[test]
-    fn diff_range_isolates_the_change() {
-        // Same-length change in the middle.
-        let a = b"meta....friend_source=all....tail";
-        let b = b"meta....friend_source=off....tail";
-        let (s, e) = super::diff_range(a, b).unwrap();
-        assert_eq!(&b[s..e], b"off" as &[u8], "s={s} e={e}");
-        // Identical -> None.
-        assert_eq!(super::diff_range(a, a), None);
-        // Grown tail.
-        let (s2, e2) = super::diff_range(b"abc", b"abcDEF").unwrap();
-        assert_eq!((s2, e2), (3, 6));
+    fn settings_patch_probe_logs_only_settings_proto_bodies() {
+        // Build a GuestToHost op-0x2b frame: 16-byte header (declared_len = the
+        // descriptor length), then descriptor bytes containing the URL, then the
+        // small body (the proto delta).
+        fn frame_2b(descriptor: &[u8], body: &[u8]) -> Frame {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&1u16.to_le_bytes()); // tag=1 guest->host
+            bytes.extend_from_slice(&0x2bu16.to_le_bytes()); // opcode
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // id
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // seq
+            bytes.extend_from_slice(&(descriptor.len() as u32).to_le_bytes()); // declared_len
+            bytes.extend_from_slice(descriptor);
+            bytes.extend_from_slice(body);
+            Frame {
+                direction: Direction::GuestToHost,
+                bytes,
+            }
+        }
+        let log = RingLog::new(8);
+        let mut p = SettingsPatchProbe::new(log.clone(), 16);
+        // A settings-proto PATCH → body logged.
+        p.on_frame(&frame_2b(
+            b"PATCH /users/@me/settings-proto/1 ...",
+            b"PROTO_DELTA_OFF",
+        ));
+        // A non-settings REST call → ignored.
+        p.on_frame(&frame_2b(b"POST /channels/1/messages ...", b"ignore me"));
+        let lines = log.snapshot();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("settings-patch") && lines[0].contains("PROTO_DELTA_OFF"),
+            "{lines:?}"
+        );
     }
 
     #[test]
